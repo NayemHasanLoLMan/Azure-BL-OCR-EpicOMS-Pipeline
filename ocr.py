@@ -1,0 +1,266 @@
+import argparse
+import base64
+import csv
+import json
+import logging
+import mimetypes
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import TypeVar
+
+from openai import OpenAI
+from pydantic import BaseModel
+
+T = TypeVar("T", bound=BaseModel)
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+CONFIG_PATH = PROJECT_ROOT / "Config" / "config.json"
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+SUPPORTED_EXTS = {".pdf", *IMAGE_EXTS}
+
+EXTRACT_PROMPT = (
+    "Read the entire shipping document (all pages, including scanned text, stamps, "
+    "and continuation pages) and extract the structured shipping fields verbatim. "
+    "Use 'BL' for Bill of Lading, 'AWB' for Air Waybill, 'FCR' for Forwarder's Cargo Receipt, "
+    "or 'OTHER'. Use null for missing scalar fields and [] for missing lists. "
+    "Never invent values not present in the document."
+)
+
+
+class ShippingDocument(BaseModel):
+    document_type: str
+    document_number: str | None
+    master_document_number: str | None
+    booking_number: str | None
+    carrier: str | None
+    shipper: str | None
+    consignee: str | None
+    notify_party: str | None
+    vessel_or_flight: str | None
+    port_of_loading: str | None
+    port_of_discharge: str | None
+    place_of_receipt: str | None
+    place_of_delivery: str | None
+    issue_date: str | None
+    shipped_on_board_date: str | None
+    freight_terms: str | None
+    containers: list[str]
+    packages: str | None
+    gross_weight: str | None
+    chargeable_weight: str | None
+    volume_cbm: str | None
+    invoice_numbers: list[str]
+    po_numbers: list[str]
+    exp_numbers: list[str]
+    goods_description: str | None
+
+
+CSV_FIELDS = ["file_name", "status", "error_type", "error", *ShippingDocument.model_fields]
+
+
+def load_config(config_path: Path = CONFIG_PATH) -> dict:
+    if not config_path.is_file():
+        return {}
+    return json.loads(config_path.read_text(encoding="utf-8"))
+
+
+def resolve_project_path(raw: str) -> Path:
+    path = Path(raw)
+    return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
+
+
+def load_dotenv(env_path: Path | None = None) -> None:
+    path = env_path or (PROJECT_ROOT / ".env")
+    if not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def setup_run_logger(name: str, logs_dir: Path) -> tuple[logging.Logger, Path]:
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path = logs_dir / f"{name}_{stamp}.log"
+    logger = logging.getLogger(f"{name}_{stamp}")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(fmt)
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    return logger, log_path
+
+
+def build_file_input(path: Path) -> dict:
+    if not path.is_file():
+        raise FileNotFoundError(f"File not found: {path}")
+
+    ext = path.suffix.lower()
+    # shortcut: inline base64 is simplest for typical docs; use client.files.create() for large PDFs (>20 MB)
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+
+    if ext == ".pdf":
+        return {
+            "type": "input_file",
+            "filename": path.name,
+            "file_data": f"data:application/pdf;base64,{encoded}",
+        }
+    if ext in IMAGE_EXTS:
+        mime = mimetypes.guess_type(path.name)[0] or "image/png"
+        return {
+            "type": "input_image",
+            "image_url": f"data:{mime};base64,{encoded}",
+        }
+    raise ValueError(f"Unsupported file type '{ext}'. Use PDF or an image ({', '.join(sorted(IMAGE_EXTS))}).")
+
+
+def create_client(config: dict | None = None) -> tuple[OpenAI, str]:
+    load_dotenv()
+    azure_cfg = (config or load_config()).get("azure", {})
+    endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT") or azure_cfg.get("endpoint")
+    deployment = os.environ.get("AZURE_OPENAI_DEPLOYMENT") or azure_cfg.get("deployment")
+    if not endpoint or not deployment:
+        raise ValueError("Azure endpoint and deployment must be set in Config/config.json or environment variables.")
+
+    api_key_var = azure_cfg.get("api_key_env_var", "AZURE_OPENAI_API_KEY")
+    api_key = os.environ.get(api_key_var)
+    if not api_key:
+        from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+
+        api_key = get_bearer_token_provider(
+            DefaultAzureCredential(),
+            "https://cognitiveservices.azure.com/.default",
+        )
+    max_retries = int(azure_cfg.get("max_retries", 3))
+    return OpenAI(base_url=endpoint, api_key=api_key, max_retries=max_retries), deployment
+
+
+def parse_document(path: Path, schema: type[T], prompt: str, client: OpenAI, deployment: str) -> T:
+    response = client.responses.parse(
+        model=deployment,
+        input=[
+            {
+                "role": "user",
+                "content": [
+                    build_file_input(path),
+                    {"type": "input_text", "text": prompt},
+                ],
+            }
+        ],
+        text_format=schema,
+    )
+    if response.output_parsed is None:
+        raise RuntimeError(f"Model returned no structured output for {path.name}")
+    return response.output_parsed
+
+
+def collect_files(target: Path, exts: set[str] = SUPPORTED_EXTS) -> list[Path]:
+    if not target.exists():
+        raise FileNotFoundError(f"Path not found: {target}")
+    if target.is_file():
+        if target.suffix.lower() not in exts:
+            raise ValueError(f"Unsupported file type '{target.suffix.lower()}'")
+        return [target]
+    files = sorted(
+        (p for p in target.iterdir() if p.is_file() and p.suffix.lower() in exts),
+        key=lambda p: p.name.lower(),
+    )
+    if not files:
+        raise FileNotFoundError(f"No matching files found in: {target}")
+    return files
+
+
+def write_outputs(records: list[dict], reports_dir: Path) -> tuple[Path, Path]:
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    json_path = reports_dir / "bl_results.json"
+    csv_path = reports_dir / "bl_results.csv"
+
+    json_path.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # UTF-8 BOM lets Excel open Unicode text directly without encoding prompts
+    with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS, extrasaction="ignore")
+        writer.writeheader()
+        for record in records:
+            writer.writerow(
+                {
+                    k: "; ".join(v) if isinstance(v, list) else ("" if v is None else v)
+                    for k, v in record.items()
+                }
+            )
+
+    return json_path, csv_path
+
+
+def process_path(target: Path, reports_dir: Path, logs_dir: Path, workers: int, config: dict) -> tuple[list[dict], Path, Path, Path]:
+    logger, log_path = setup_run_logger("ocr", logs_dir)
+    files = collect_files(target)
+    client, deployment = create_client(config)
+    results_by_name: dict[str, dict] = {}
+    total = len(files)
+    logger.info("Starting OCR extraction for %d file(s) from %s", total, target)
+
+    def run_one(path: Path) -> dict:
+        try:
+            doc = parse_document(path, ShippingDocument, EXTRACT_PROMPT, client, deployment)
+            return {"file_name": path.name, "status": "ok", "error_type": "", "error": None, **doc.model_dump()}
+        except Exception as exc:
+            return {"file_name": path.name, "status": "error", "error_type": "Technical", "error": str(exc)}
+
+    done = 0
+    # shortcut: fixed thread pool without adaptive rate-limit backoff; lower --workers if Azure throttles
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, total))) as pool:
+        for future in as_completed(pool.submit(run_one, f) for f in files):
+            record = future.result()
+            results_by_name[record["file_name"]] = record
+            done += 1
+            detail = record.get("document_number") or record.get("error") or ""
+            logger.info("[%d/%d] %s: %s -> %s", done, total, record["status"].upper(), record["file_name"], detail)
+
+    ordered = [results_by_name[f.name] for f in files]
+    json_path, csv_path = write_outputs(ordered, reports_dir)
+    return ordered, json_path, csv_path, log_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = load_config()
+    paths_cfg = cfg.get("paths", {})
+    default_input = resolve_project_path(paths_cfg.get("input_dir", "../BL Scaning Document"))
+    default_reports = resolve_project_path(paths_cfg.get("reports_dir", "Reports"))
+    default_logs = resolve_project_path(paths_cfg.get("logs_dir", "Logs"))
+    default_workers = int(cfg.get("pipeline", {}).get("workers", 4))
+
+    parser = argparse.ArgumentParser(description="Extract structured shipping fields from BL/AWB PDFs via Azure OpenAI.")
+    parser.add_argument("path", nargs="?", type=Path, default=default_input, help="PDF/image file or folder")
+    parser.add_argument("--out", type=Path, default=default_reports, help="Reports folder for JSON and CSV (default: ./Reports)")
+    parser.add_argument("--workers", type=int, default=default_workers, help="Parallel API requests (default from Config/config.json)")
+    args = parser.parse_args(argv)
+
+    try:
+        records, json_path, csv_path, log_path = process_path(args.path, args.out, default_logs, args.workers, cfg)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    ok_count = sum(1 for r in records if r["status"] == "ok")
+    err_count = len(records) - ok_count
+    print(f"\nDone: {ok_count}/{len(records)} succeeded, {err_count} failed.")
+    print(f"JSON: {json_path}")
+    print(f"CSV:  {csv_path}")
+    print(f"Log:  {log_path}")
+    return 0 if err_count == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

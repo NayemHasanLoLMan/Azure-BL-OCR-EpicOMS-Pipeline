@@ -1,0 +1,24 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+Test_key
+*.key
+*.pem
+
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Runtime logs, local SQLite DB, and generated shipment outputs/reports
+Logs/*.log
+Logs/*.db
+Logs/*.db-wal
+Logs/*.db-shm
+pipeline_output/
+Reports/bl_results.csv
+Reports/bl_results.json
+Reports/pipeline_report.csv
+Reports/failure_report_*.csv

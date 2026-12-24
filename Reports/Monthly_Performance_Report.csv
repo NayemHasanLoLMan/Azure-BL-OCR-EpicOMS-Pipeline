@@ -1,0 +1,2 @@
+Month,Total runs,Successful,Failed,Hours saved,Remarks
+2026-12,2,2,0,TBD,"Initial baseline batch runs on 2026-12-23: 27/27 BL/AWB/FCR PDFs extracted via ocr.py (1m58s) and 27/27 renamed to BL-<invoice>.pdf via pipeline.py (35s); 0 failures."

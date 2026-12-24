@@ -1,0 +1,298 @@
+import asyncio
+import json
+import re
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from backend.engine import PipelineEngine
+from ocr import load_config
+from pipeline import unique_dest_path
+
+PIPELINE_STAGES = [
+    {"key": "FILE_DETECTED", "order": 1, "label": "File Detected", "description": "New PDF detected in watched shared drive folder."},
+    {"key": "OCR_STARTED", "order": 2, "label": "OCR Started", "description": "OCR job picked up by worker."},
+    {"key": "OCR_RUNNING", "order": 3, "label": "OCR Running", "description": "Azure OpenAI currently extracting text and invoice number."},
+    {"key": "EXTRACTION_LOGGED", "order": 4, "label": "Extraction Logged", "description": "OCR output and timing recorded in extraction log."},
+    {"key": "VALIDATION_SUCCESS", "order": 5, "label": "Validation Passed", "description": "Valid commercial invoice number extracted."},
+    {"key": "VALIDATION_FAILED", "order": 5, "label": "Validation Failed", "description": "OCR failed or no invoice number found; routed to fail/."},
+    {"key": "RENAMING", "order": 6, "label": "Renaming File", "description": "Renaming PDF to BL-<invoice_number>.pdf."},
+    {"key": "RENAMED", "order": 7, "label": "File Renamed", "description": "Renamed PDF saved to success/ folder."},
+    {"key": "EPICOM_INJECTION_STARTED", "order": 8, "label": "EpicOMS Injecting", "description": "Uploading renamed BL PDF and invoice metadata to EpicOMS."},
+    {"key": "EPICOM_INJECTED", "order": 9, "label": "EpicOMS Injected", "description": "File successfully injected into EpicOMS."},
+    {"key": "EPICOM_FAILED", "order": 9, "label": "EpicOMS Failed", "description": "EpicOMS injection failed; eligible for manual retry."},
+    {"key": "MANUAL_INTERVENTION", "order": 10, "label": "Manual Intervention", "description": "Operator overrode invoice, retried a step, or skipped job."},
+]
+
+SAFE_UPLOAD_RE = re.compile(r'[^A-Za-z0-9._ -]+')
+
+
+class StartPipelineRequest(BaseModel):
+    input_dir: str | None = Field(default=None, description="Optional override for watched shared-drive folder path.")
+    scan_existing: bool | None = Field(
+        default=None,
+        description="If true, also enqueue PDFs already sitting in the watch folder. Defaults to Config/config.json.",
+    )
+
+
+class ScanFolderRequest(BaseModel):
+    include_existing: bool = Field(default=True, description="Include PDFs already present before pipeline started.")
+    max_files: int | None = Field(default=None, ge=1, le=500, description="Optional limit on number of files to enqueue.")
+
+
+class ProcessFileRequest(BaseModel):
+    file_path: str = Field(..., description="Full or workspace-relative path to a PDF file.")
+    force: bool = Field(default=True, description="Process even if this exact file fingerprint was processed earlier.")
+
+
+class InterveneRequest(BaseModel):
+    action: Literal["override_invoice", "retry_ocr", "retry_epicoms", "skip", "mark_failed"]
+    invoice_numbers: list[str] | None = Field(
+        default=None,
+        description="Required when action='override_invoice', e.g. ['E10210US26-4094'].",
+    )
+    note: str = Field(default="", description="Operator reason recorded in audit log.")
+    proceed_to_epicoms: bool = Field(
+        default=True,
+        description="When action='override_invoice', immediately inject renamed PDF into EpicOMS.",
+    )
+
+
+def create_app(engine: PipelineEngine | None = None) -> FastAPI:
+    cfg = load_config()
+    cors_origins = cfg.get("api", {}).get("cors_origins", ["*"])
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.engine = engine or PipelineEngine(cfg)
+        yield
+        app.state.engine.shutdown()
+
+    app = FastAPI(
+        title="Azure BL OCR & EpicOMS Pipeline API",
+        version="1.0.0",
+        description=(
+            "Backend API for real-time visualization and control of the BL PDF OCR, "
+            "invoice extraction, renaming (BL-<invoice>.pdf), EpicOMS injection, "
+            "and human-in-the-loop manual intervention pipeline."
+        ),
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def get_engine(request: Request) -> PipelineEngine:
+        return request.app.state.engine
+
+    # ---------- Health & Stages ----------
+
+    @app.get("/api/v1/health", tags=["Health & Status"])
+    def health(request: Request) -> dict[str, Any]:
+        eng = get_engine(request)
+        return {
+            "status": "ok",
+            "project_name": eng.config.get("project_name"),
+            "project_id": eng.config.get("project_id"),
+            "pipeline_state": eng.state,
+            "azure_deployment": eng.config.get("azure", {}).get("deployment"),
+            "epicoms_mode": eng.epicoms_cfg.get("mode", "mock"),
+            "watch_folder_exists": eng.watch_dir.is_dir(),
+        }
+
+    @app.get("/api/v1/pipeline/stages", tags=["Health & Status"])
+    def list_stages() -> dict[str, Any]:
+        return {"stages": PIPELINE_STAGES}
+
+    @app.get("/api/v1/pipeline/status", tags=["Health & Status"])
+    def pipeline_status(request: Request) -> dict[str, Any]:
+        return get_engine(request).get_status()
+
+    # ---------- Live SSE Stream ----------
+
+    @app.get("/api/v1/pipeline/events", tags=["Health & Status"])
+    async def pipeline_events(request: Request) -> StreamingResponse:
+        eng = get_engine(request)
+        loop = asyncio.get_running_loop()
+        q = eng.events.subscribe(loop)
+
+        async def event_generator():
+            try:
+                snapshot = {"event": "snapshot", "data": eng.get_status()}
+                yield f"event: snapshot\ndata: {json.dumps(snapshot['data'])}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        evt = await asyncio.wait_for(q.get(), timeout=15.0)
+                        evt_name = evt.get("event", "message")
+                        yield f"event: {evt_name}\ndata: {json.dumps(evt)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+            finally:
+                eng.events.unsubscribe(q)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
+    # ---------- Pipeline Controls (Start / Pause / Resume / Stop / Scan) ----------
+
+    @app.post("/api/v1/pipeline/start", tags=["Pipeline Controls"])
+    def start_pipeline(request: Request, body: StartPipelineRequest | None = None) -> dict[str, Any]:
+        eng = get_engine(request)
+        payload = body or StartPipelineRequest()
+        try:
+            return eng.start(input_dir=payload.input_dir, scan_existing=payload.scan_existing)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/v1/pipeline/pause", tags=["Pipeline Controls"])
+    def pause_pipeline(request: Request) -> dict[str, Any]:
+        return get_engine(request).pause()
+
+    @app.post("/api/v1/pipeline/resume", tags=["Pipeline Controls"])
+    def resume_pipeline(request: Request) -> dict[str, Any]:
+        return get_engine(request).resume()
+
+    @app.post("/api/v1/pipeline/stop", tags=["Pipeline Controls"])
+    def stop_pipeline(request: Request) -> dict[str, Any]:
+        return get_engine(request).stop()
+
+    @app.post("/api/v1/pipeline/scan", tags=["Pipeline Controls"])
+    def trigger_scan(request: Request, body: ScanFolderRequest | None = None) -> dict[str, Any]:
+        eng = get_engine(request)
+        payload = body or ScanFolderRequest()
+        try:
+            detected = eng.scan_folder(include_existing=payload.include_existing, max_files=payload.max_files)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"detected_count": len(detected), "jobs": detected}
+
+    # ---------- Jobs & Step Tracking ----------
+
+    @app.get("/api/v1/jobs", tags=["Jobs & Step Tracking"])
+    def list_jobs(
+        request: Request,
+        status: str | None = Query(default=None, description="Filter by status: QUEUED, RUNNING, PAUSED, SUCCESS, FAIL, SKIPPED"),
+        step: str | None = Query(default=None, description="Filter by current_step, e.g. OCR_RUNNING, EPICOM_INJECTED"),
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        eng = get_engine(request)
+        items = eng.store.list_jobs(status=status, step=step, limit=limit, offset=offset)
+        return {"count": len(items), "jobs": items}
+
+    @app.get("/api/v1/jobs/{job_id}", tags=["Jobs & Step Tracking"])
+    def get_job(request: Request, job_id: str) -> dict[str, Any]:
+        job = get_engine(request).store.get_job(job_id, include_steps=True)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+        return job
+
+    @app.post("/api/v1/jobs/process-file", status_code=202, tags=["Jobs & Step Tracking"])
+    def process_file(request: Request, body: ProcessFileRequest) -> dict[str, Any]:
+        eng = get_engine(request)
+        path = Path(body.file_path)
+        if not path.is_absolute():
+            path = (eng.watch_dir / path).resolve() if not path.exists() else path.resolve()
+        try:
+            return eng.enqueue_single_file(path, force=body.force)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/jobs/upload", status_code=202, tags=["Jobs & Step Tracking"])
+    async def upload_pdf(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+        eng = get_engine(request)
+        raw_name = Path(file.filename or "").name
+        safe_name = SAFE_UPLOAD_RE.sub("_", raw_name).strip(" .")
+        if not safe_name or Path(safe_name).suffix.lower() != ".pdf":
+            raise HTTPException(status_code=400, detail="Only .pdf files can be uploaded.")
+
+        content = await file.read()
+        if not content:
+            raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+
+        eng.watch_dir.mkdir(parents=True, exist_ok=True)
+        dest = unique_dest_path(eng.watch_dir, safe_name)
+        # Ensure resolved upload destination cannot escape watch_dir
+        if dest.resolve().parent != eng.watch_dir.resolve():
+            raise HTTPException(status_code=400, detail="Invalid upload filename.")
+        dest.write_bytes(content)
+        return eng.enqueue_single_file(dest, force=True)
+
+    # ---------- Manual Intervention ----------
+
+    @app.post("/api/v1/jobs/{job_id}/intervene", tags=["Manual Intervention"])
+    def intervene_job(request: Request, job_id: str, body: InterveneRequest) -> dict[str, Any]:
+        eng = get_engine(request)
+        try:
+            return eng.intervene(
+                job_id=job_id,
+                action=body.action,
+                invoice_numbers=body.invoice_numbers,
+                note=body.note,
+                proceed_to_epicoms=body.proceed_to_epicoms,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ---------- Extraction Logs & Reports ----------
+
+    @app.get("/api/v1/logs", tags=["Logs & Reports"])
+    def get_logs(
+        request: Request,
+        job_id: str | None = Query(default=None),
+        level: str | None = Query(default=None, description="INFO, WARNING, or ERROR"),
+        step: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        logs = get_engine(request).store.list_logs(job_id=job_id, level=level, step=step, limit=limit)
+        return {"count": len(logs), "logs": logs}
+
+    @app.get("/api/v1/reports", tags=["Logs & Reports"])
+    def list_reports(request: Request) -> dict[str, Any]:
+        reports_dir = get_engine(request).reports_dir
+        files = sorted(
+            (p for p in reports_dir.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".json"}),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        return {
+            "reports_dir": str(reports_dir),
+            "reports": [
+                {"filename": p.name, "size_bytes": p.stat().st_size, "download_url": f"/api/v1/reports/{p.name}"}
+                for p in files
+            ],
+        }
+
+    @app.get("/api/v1/reports/{filename}", tags=["Logs & Reports"])
+    def download_report(request: Request, filename: str) -> FileResponse:
+        if Path(filename).name != filename or Path(filename).suffix.lower() not in {".csv", ".json"}:
+            raise HTTPException(status_code=400, detail="Invalid report filename.")
+        reports_dir = get_engine(request).reports_dir.resolve()
+        target = (reports_dir / filename).resolve()
+        if target.parent != reports_dir or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Report '{filename}' not found.")
+        return FileResponse(path=str(target), filename=target.name)
+
+    return app
+
+
+app = create_app()

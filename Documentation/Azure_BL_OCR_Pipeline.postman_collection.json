@@ -1,0 +1,493 @@
+{
+  "info": {
+    "_postman_id": "8e1c9d4e-7a3b-4c4b-9e6a-2b5c9f120001",
+    "name": "Azure BL OCR & EpicOMS Pipeline API",
+    "description": "FastAPI backend for real-time visualization, folder watching, Azure OpenAI OCR, BL-<invoice>.pdf renaming, EpicOMS injection, start/pause/resume/stop controls, and manual intervention.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8000",
+      "type": "string"
+    },
+    {
+      "key": "jobId",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "reportFilename",
+      "value": "pipeline_report.csv",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Health & Live Status",
+      "item": [
+        {
+          "name": "Health Check",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "health"]
+            },
+            "description": "Verify backend health, pipeline state, watch folder availability, and EpicOMS mode (secrets are never exposed)."
+          }
+        },
+        {
+          "name": "Get Pipeline Stages (Stepper Metadata)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/stages",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "stages"]
+            },
+            "description": "Returns the ordered list of visual pipeline steps (FILE_DETECTED -> OCR_STARTED -> OCR_RUNNING -> EXTRACTION_LOGGED -> VALIDATION -> RENAMING -> RENAMED -> EPICOM_INJECTION -> EPICOM_INJECTED) for building the frontend showcase."
+          }
+        },
+        {
+          "name": "Get Live Pipeline Status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/status",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "status"]
+            },
+            "description": "Live dashboard snapshot: current state (IDLE/RUNNING/PAUSED), active_jobs (which file is currently running OCR), and counts grouped by status, step, and EpicOMS status."
+          }
+        },
+        {
+          "name": "Subscribe Live Events (SSE Stream)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Accept",
+                "value": "text/event-stream"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/events",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "events"]
+            },
+            "description": "Server-Sent Events (SSE) stream pushing real-time snapshot, pipeline_state, and step_update JSON events as files move through each stage. Frontend uses EventSource('/api/v1/pipeline/events')."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Pipeline Controls",
+      "item": [
+        {
+          "name": "Start Pipeline (Watch New Files Only)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"scan_existing\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/start",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "start"]
+            },
+            "description": "Starts the shared-drive folder watcher and OCR workers. With scan_existing=false, only newly dropped PDFs trigger automatically."
+          }
+        },
+        {
+          "name": "Start Pipeline (Include Existing Files)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"scan_existing\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/start",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "start"]
+            },
+            "description": "Starts the pipeline and immediately queues all unprocessed PDFs already present in the watched folder."
+          }
+        },
+        {
+          "name": "Pause Pipeline",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/pause",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "pause"]
+            },
+            "description": "Pauses folder watching and holds queued files cleanly without killing in-flight OCR calls."
+          }
+        },
+        {
+          "name": "Resume Pipeline",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/resume",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "resume"]
+            },
+            "description": "Resumes a PAUSED pipeline back to RUNNING."
+          }
+        },
+        {
+          "name": "Stop Pipeline",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/stop",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "stop"]
+            },
+            "description": "Gracefully stops folder watcher and worker threads (state returns to IDLE)."
+          }
+        },
+        {
+          "name": "Trigger Immediate Folder Scan",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"include_existing\": true,\n  \"max_files\": 3\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/pipeline/scan",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "pipeline", "scan"]
+            },
+            "description": "Triggers an immediate scan of the watch folder (use max_files to demo a small batch)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Jobs & Step Tracking",
+      "item": [
+        {
+          "name": "List All Jobs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.jobs && data.jobs.length > 0) {",
+                  "  pm.collectionVariables.set('jobId', data.jobs[0].job_id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs?limit=50&offset=0",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs"],
+              "query": [
+                {"key": "limit", "value": "50"},
+                {"key": "offset", "value": "0"}
+              ]
+            },
+            "description": "Lists all file jobs with current step, status, invoice numbers, renamed filename, and EpicOMS status. Automatically saves the latest job_id into {{jobId}}."
+          }
+        },
+        {
+          "name": "List Failed Jobs Only",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs?status=FAIL",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs"],
+              "query": [
+                {"key": "status", "value": "FAIL"}
+              ]
+            },
+            "description": "Filters jobs requiring human-in-the-loop manual intervention."
+          }
+        },
+        {
+          "name": "Get Job Details & Step Timeline",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs/{{jobId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs", "{{jobId}}"]
+            },
+            "description": "Returns full details and the ordered step-by-step timeline (with timestamps and duration_ms) for a single BL PDF."
+          }
+        },
+        {
+          "name": "Process Single PDF by Path",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.job_id) {",
+                  "  pm.collectionVariables.set('jobId', data.job_id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"file_path\": \"MAERSK WEB OBL (1).pdf\",\n  \"force\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs/process-file",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs", "process-file"]
+            },
+            "description": "Triggers the pipeline on a single PDF inside the watch folder (or an absolute path) and stores its job_id in {{jobId}}."
+          }
+        },
+        {
+          "name": "Upload PDF into Watch Folder & Process",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.job_id) {",
+                  "  pm.collectionVariables.set('jobId', data.job_id);",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                {
+                  "key": "file",
+                  "type": "file",
+                  "src": ""
+                }
+              ]
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs/upload",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs", "upload"]
+            },
+            "description": "Uploads a PDF file into the watch folder and immediately starts OCR -> rename -> EpicOMS injection."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Manual Intervention",
+      "item": [
+        {
+          "name": "Override Invoice Number & Complete",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"override_invoice\",\n  \"invoice_numbers\": [\"E10210US26-4094\"],\n  \"note\": \"Verified invoice number manually from scanned BL\",\n  \"proceed_to_epicoms\": true\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs/{{jobId}}/intervene",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs", "{{jobId}}", "intervene"]
+            },
+            "description": "Human-in-the-loop override: supplies the verified invoice number, renames the PDF to BL-<invoice>.pdf in success/, cleans up fail/ copy if present, and injects into EpicOMS."
+          }
+        },
+        {
+          "name": "Retry OCR for Job",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"retry_ocr\",\n  \"note\": \"Re-running OCR after Azure quota recovery\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs/{{jobId}}/intervene",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs", "{{jobId}}", "intervene"]
+            },
+            "description": "Re-queues the file from OCR_STARTED."
+          }
+        },
+        {
+          "name": "Retry EpicOMS Injection Only",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"retry_epicoms\",\n  \"note\": \"Retrying EpicOMS upload after endpoint maintenance\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs/{{jobId}}/intervene",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs", "{{jobId}}", "intervene"]
+            },
+            "description": "Retries only the EpicOMS injection step for an already-renamed BL PDF."
+          }
+        },
+        {
+          "name": "Skip / Dismiss Job",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"action\": \"skip\",\n  \"note\": \"Duplicate test scan - skipped by operator\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/jobs/{{jobId}}/intervene",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "jobs", "{{jobId}}", "intervene"]
+            },
+            "description": "Marks a job as SKIPPED with an operator audit note."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Extraction Logs & Reports",
+      "item": [
+        {
+          "name": "Get Extraction & Pipeline Logs",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/logs?limit=100",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "logs"],
+              "query": [
+                {"key": "limit", "value": "100"}
+              ]
+            },
+            "description": "Returns recent extraction and pipeline event logs. Supports optional query filters: job_id, level (INFO/WARNING/ERROR), step."
+          }
+        },
+        {
+          "name": "Get Logs for Specific Job",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/logs?job_id={{jobId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "logs"],
+              "query": [
+                {"key": "job_id", "value": "{{jobId}}"}
+              ]
+            },
+            "description": "Returns extraction logs scoped to {{jobId}}."
+          }
+        },
+        {
+          "name": "List Available Reports",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reports",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reports"]
+            },
+            "description": "Lists generated CSV and JSON reports in Reports/ (pipeline_report.csv, failure_report_*.csv, Monthly_Performance_Report.csv)."
+          }
+        },
+        {
+          "name": "Download Report CSV",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/reports/{{reportFilename}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "reports", "{{reportFilename}}"]
+            },
+            "description": "Downloads a report file from Reports/ (defaults to pipeline_report.csv)."
+          }
+        }
+      ]
+    }
+  ]
+}
