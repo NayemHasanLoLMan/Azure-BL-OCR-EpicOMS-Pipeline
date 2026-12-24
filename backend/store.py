@@ -54,7 +54,7 @@ class EventBus:
 
 
 class PipelineStore:
-    """SQLite-backed state store for jobs, step timelines, and extraction logs."""
+    """SQLite-backed state store for jobs, step timelines, retries, and extraction logs."""
 
     def __init__(self, db_path: Path) -> None:
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,6 +84,10 @@ class PipelineStore:
                     error_type TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     manual_override INTEGER NOT NULL DEFAULT 0,
+                    retry_count INTEGER NOT NULL DEFAULT 0,
+                    ocr_duration_ms INTEGER,
+                    rpa_duration_ms INTEGER,
+                    screenshot_path TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -115,6 +119,18 @@ class PipelineStore:
                 CREATE INDEX IF NOT EXISTS idx_logs_job_id ON extraction_logs(job_id);
                 """
             )
+            # Safe additive migration for existing SQLite databases created before retry/metrics columns
+            existing_cols = {
+                r["name"] for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
+            }
+            for col_name, col_def in [
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("ocr_duration_ms", "INTEGER"),
+                ("rpa_duration_ms", "INTEGER"),
+                ("screenshot_path", "TEXT"),
+            ]:
+                if col_name not in existing_cols:
+                    self._conn.execute(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}")
             self._conn.commit()
 
     def close(self) -> None:
@@ -158,6 +174,16 @@ class PipelineStore:
             self._conn.execute(f"UPDATE jobs SET {cols} WHERE job_id = ?", values)
             self._conn.commit()
         return self.get_job(job_id)
+
+    def increment_retry(self, job_id: str) -> int:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE jobs SET retry_count = retry_count + 1, updated_at = ? WHERE job_id = ?",
+                (utc_now(), job_id),
+            )
+            self._conn.commit()
+            row = self._conn.execute("SELECT retry_count FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            return int(row["retry_count"]) if row else 0
 
     def add_step(
         self,
@@ -245,6 +271,13 @@ class PipelineStore:
                 ]
             return job
 
+    def list_incomplete_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE status IN ('QUEUED', 'RUNNING', 'PAUSED') ORDER BY created_at ASC"
+            ).fetchall()
+            return [self._deserialize_job(r) for r in rows]
+
     def list_jobs(
         self,
         status: str | None = None,
@@ -292,6 +325,20 @@ class PipelineStore:
             rows = self._conn.execute(query, params).fetchall()
             return [{**dict(r), "details": json.loads(r["details"] or "{}")} for r in rows]
 
+    def get_monthly_stats(self, year_month: str) -> dict[str, int]:
+        prefix = f"{year_month}%"
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM jobs WHERE created_at LIKE ? GROUP BY status",
+                (prefix,),
+            ).fetchall()
+        counts = {r["status"]: r["cnt"] for r in rows}
+        return {
+            "total": sum(counts.values()),
+            "successful": counts.get("SUCCESS", 0),
+            "failed": counts.get("FAIL", 0),
+        }
+
     def get_summary_counts(self) -> dict[str, Any]:
         with self._lock:
             status_rows = self._conn.execute(
@@ -306,6 +353,9 @@ class PipelineStore:
             manual_count = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM jobs WHERE manual_override = 1"
             ).fetchone()["cnt"]
+            total_retries = self._conn.execute(
+                "SELECT COALESCE(SUM(retry_count), 0) AS cnt FROM jobs"
+            ).fetchone()["cnt"]
             active_rows = self._conn.execute(
                 "SELECT job_id, source_file, current_step, updated_at FROM jobs WHERE status = 'RUNNING' ORDER BY updated_at ASC"
             ).fetchall()
@@ -313,12 +363,12 @@ class PipelineStore:
         by_status = {r["status"]: r["cnt"] for r in status_rows}
         by_step = {r["current_step"]: r["cnt"] for r in step_rows}
         by_epicoms = {r["epicoms_status"]: r["cnt"] for r in epicoms_rows}
-        total = sum(by_status.values())
         return {
-            "total": total,
+            "total": sum(by_status.values()),
             "by_status": by_status,
             "by_step": by_step,
             "by_epicoms": by_epicoms,
             "manual_overrides": manual_count,
+            "total_retries": int(total_retries),
             "active_jobs": [dict(r) for r in active_rows],
         }

@@ -1,40 +1,44 @@
-# Process Flow — Azure BL OCR & Rename Automation
+# Process Flow — Azure BL OCR & EpicOMS RPA Automation
 
 **Project Name:** Azure BL OCR & Rename Automation  
 **Project ID:** EPIC-RPA-BL-OCR-001  
-**Version / Date:** v1.0 / 2026-12-23  
+**Version / Date:** v2.0 / 2026-12-24  
 
-## 1. End-to-End Process Flow Diagram
+## 1. End-to-End Dual-Queue Process Flow
 
 ```mermaid
 flowchart TD
-    A["1. Start Trigger<br/>(Scheduled Power Automate Unattended Flow / CLI)"] --> B["2. Load Config & Credentials<br/>Config/config.json + Secure Store (.env / Key Vault)"]
-    B --> C["3. Scan Input Folder<br/>Collect *.pdf from BL Scaning Document"]
-    C --> D{"PDFs found?"}
-    D -- No --> E["Log Technical Error & Alert Support"]
-    D -- Yes --> F["4. Base64-Encode PDF & Call Azure OpenAI<br/>gpt-6.3-astra (max_retries=3, workers=4)"]
-    F --> G{"API / OCR succeeded?"}
-    G -- No (Technical Error) --> H["Copy/Move original PDF to fail/<br/>Record Technical Failure"]
-    G -- Yes --> I["5. Validate & Sanitize Extracted Invoice No.<br/>Strip invalid chars, dedupe, build BL-<invoice>.pdf"]
-    I --> J{"Valid invoice no. found?"}
-    J -- No (Data Exception) --> K["Copy/Move original PDF to fail/<br/>Record Data Exception"]
-    J -- Yes --> L["6. Collision Check & Route to success/<br/>Rename BL-<invoice>.pdf (or suffix (2) if duplicate)"]
-    H --> M["7. Write Run Log (Logs/) & Reports (Reports/)<br/>pipeline_report.csv + failure_report_*.csv if failed"]
-    K --> M
-    L --> M
-    M --> N{"Any failures?"}
-    N -- Yes --> O["8a. Send Failure Alert + Failure Report<br/>to Business Owner (Data) / Support (Technical)"]
-    N -- No --> P["8b. Send Run Completed Notification"]
+    A["1. Shared Drive Folder Watcher Loop<br/>Non-blocking stability check + fingerprint dedupe"] --> B["FILE_DETECTED<br/>Persist job in SQLite + SSE push"]
+    B --> C["2. Parallel OCR Queue (4 workers)<br/>OCR_STARTED -> OCR_RUNNING (Azure OpenAI gpt-6.3-astra)"]
+    C --> D{"OCR succeeded?"}
+    D -- "Transient Technical Error" --> R1["Auto-Retry OCR (exponential backoff)<br/>OCR_RETRYING up to ocr_max_attempts"]
+    R1 -- "Retries Exhausted" --> F1["Route original PDF to fail/<br/>error_type=Technical + Daily Failure Report"]
+    R1 -- "Retry" --> C
+    D -- "OK" --> E["EXTRACTION_LOGGED<br/>Record invoice_numbers + ocr_duration_ms"]
+    E --> F{"Valid invoice number?"}
+    F -- "No (Data Exception)" --> F2["No Blind Retry -> Route to fail/<br/>error_type=Data (Human in Loop)"]
+    F -- "Yes" --> G["VALIDATION_SUCCESS -> RENAMING -> RENAMED<br/>Collision-safe BL-<invoice>.pdf in success/"]
+    G --> H["3. Dedicated ERP RPA Queue (1 worker)<br/>Persistent Microsoft Edge session (ERPPortalSession)"]
+    H --> I["RPA_LOGIN (reused across loop)<br/>OCSF Site=ALL -> preserve (S(...)) cookieless session"]
+    I --> J{"Login OK?"}
+    J -- "5102 Rejected (Auth)" --> CB["Auth Circuit Breaker:<br/>Auto-PAUSE Pipeline + Alert IT (0 retries)"]
+    J -- "OK" --> K["RPA_NAVIGATE_SECTION -> WebFrmExportInvoiceregister -> Edit<br/>RPA_SEARCH_INVOICE (#MainContent_tbValue -> View)"]
+    K --> L{"Invoice found & verified?"}
+    L -- "Not Found / Mismatch (Data)" --> F3["Screenshot + No Blind Retry<br/>EPICOM_FAILED (error_type=Data)"]
+    L -- "Matched" --> M["RPA_UPLOAD_BL<br/>Select row -> verify invoice -> attach Original BL* (#MainContent_FileUpload5) -> Save"]
+    M --> N{"Upload OK?"}
+    N -- "Transient Technical Error" --> R2["Reset Edge Session + Backoff<br/>RPA_RETRYING up to rpa_max_attempts"]
+    R2 -- "Retry" --> H
+    R2 -- "Retries Exhausted" --> F4["Screenshot + EPICOM_FAILED (Technical)"]
+    N -- "OK" --> S["EPICOM_INJECTED (SUCCESS)<br/>Update Logs/ + Reports/ + Monthly Performance CSV"]
 ```
 
-## 2. Step-by-Step Process Table (Section 4.1)
+## 2. Optimization Summary (Looping, Retries, Error Handling, Reporting)
 
-| Step No. | Process Step | Input | Output | Decision / Human Touchpoint |
-|---|---|---|---|---|
-| 1 | Load config & initialize run logger | `Config/config.json`, `AZURE_OPENAI_API_KEY` (Key Vault in prod / `.env` local) | Runtime settings, Azure OpenAI client, `Logs/pipeline_<timestamp>.log` | Auto; fails fast with Technical error if endpoint/key invalid |
-| 2 | Scan input folder | Source folder (`..\BL Scaning Document`) | Sorted list of `.pdf` files | Auto; ignores non-PDF files; exits with error if folder missing or empty |
-| 3 | OCR PDF via Azure OpenAI | Each `.pdf` (base64 `input_file`) + `INVOICE_PROMPT` | Structured `InvoiceExtraction.invoice_numbers` list | Auto retries up to 3x on transient API errors (429/5xx) |
-| 4 | Validate & sanitize invoice number | Extracted `invoice_numbers` | Sanitized target filename `BL-<invoice_number>.pdf` or `None` | Decision: valid invoice -> `success/`; empty/missing -> `fail/` (Human in loop reviews `fail/`) |
-| 5 | Route & rename PDF | Source PDF + target folder (`success/` or `fail/`) | Renamed PDF in `pipeline_output/success/` or original PDF in `pipeline_output/fail/` | Auto collision guard (` (2)`, ` (3)`) prevents overwriting existing files |
-| 6 | Generate reports & notifications | Per-file outcomes (`status`, `error_type`, `reason`) | `Reports/pipeline_report.csv`, `Reports/failure_report_<timestamp>.csv` (on failures), `Logs/*.log` | Human touchpoint: Business Owner resolves Data exceptions in `fail/`; Support resolves Technical failures |
-| 7 | Full structured extraction (optional companion flow `ocr.py`) | PDF / image files in input folder | `Reports/bl_results.csv` and `Reports/bl_results.json` (25 shipping fields) | Auto; per-file errors isolated in report without aborting batch |
+| Area | Production Design |
+|---|---|
+| **Folder Looping & Stability** | Watcher polls on `poll_interval_seconds` using a non-blocking multi-poll `(size, mtime_ns)` stability map so large batches dropped onto a shared drive never stall detection or read half-written PDFs. Crash recovery automatically resumes unfinished `QUEUED`/`RUNNING` SQLite jobs on restart. |
+| **Dual-Queue Execution** | 4 parallel OCR workers run Azure OpenAI extraction + renaming concurrently without blocking on the browser; 1 dedicated RPA worker consumes renamed PDFs sequentially inside a single persistent Microsoft Edge session (`ERPPortalSession`), eliminating repeated logins and auto-closing Edge after `session_idle_close_seconds` of inactivity. |
+| **Smart Retry Policy** | **Technical errors** (OCR 429/5xx/timeouts, transient RPA browser/network errors) auto-retry with exponential backoff (`backoff_base_seconds * 2^(attempt-1)`) and reset the Edge session before RPA retries. **Data exceptions** (no invoice number, `InvoiceNotFoundError`, `InvoiceMismatchError`) fail fast with **0 blind retries** for human-in-loop intervention. |
+| **Auth Circuit Breaker** | `LoginRejectedError` (OCSF `5102`) triggers **0 retries** and automatically pauses the pipeline (`pause_on_auth_failure: true`) so expired/wrong credentials never lock out the ERP service account. |
+| **Logging & Reporting** | Rotating file log (`Logs/backend_pipeline.log`, 5 MB x 10 backups), full SQLite step/log history (`Logs/pipeline_state.db`), live SSE stream (`/api/v1/pipeline/events`), full run ledger (`Reports/pipeline_report.csv`), daily consolidated failure report (`Reports/failure_report_YYYYMMDD.csv`), auto-updated `Reports/Monthly_Performance_Report.csv`, and automatic failure screenshots (`Logs/rpa_screenshots/`). |

@@ -19,16 +19,60 @@
     "move_files": false,
     "workers": 4
   },
+  "retry": {
+    "ocr_max_attempts": 2,
+    "rpa_max_attempts": 3,
+    "backoff_base_seconds": 3.0,
+    "pause_on_auth_failure": true
+  },
   "watcher": {
     "poll_interval_seconds": 3,
-    "stability_wait_seconds": 0.5,
+    "stability_wait_seconds": 1.0,
     "scan_existing_on_start": false
   },
+  "logging": {
+    "max_bytes": 5242880,
+    "backup_count": 10
+  },
   "epicoms": {
-    "mode": "mock",
+    "mode": "rpa",
     "endpoint_url": "",
     "api_key_env_var": "EPICOMS_API_KEY",
-    "timeout_seconds": 30
+    "timeout_seconds": 30,
+    "rpa": {
+      "portal_url": "",
+      "section_page": "WebFrmExportInvoiceregister",
+      "section_url": "",
+      "username_env_var": "ERP_USERNAME",
+      "password_env_var": "ERP_PASSWORD",
+      "browser_channel": "msedge",
+      "headless": true,
+      "dry_run": true,
+      "timeout_ms": 20000,
+      "session_idle_close_seconds": 120,
+      "screenshots_dir": "Logs/rpa_screenshots",
+      "selectors": {
+        "username_input": "#MainContent_TextUserID",
+        "password_input": "#MainContent_TextPWD",
+        "site_select": "#MainContent_ddlSite",
+        "site_value": "ALL",
+        "login_button": "#MainContent_btnLogIn",
+        "login_error_indicator": "#linReturn",
+        "logged_in_indicator": "#linLogOff",
+        "section_nav_link": "",
+        "edit_button": "#MainContent_btnEditInvReg",
+        "search_by_select": "#MainContent_ddlSearchBy",
+        "search_by_value": "ExportInvoiceNo",
+        "invoice_search_input": "#MainContent_tbValue",
+        "search_button": "#MainContent_btnSearch",
+        "result_row_template": "#MainContent_gvSearch tr:has-text('{invoice_number}')",
+        "upload_trigger": "a:has-text('Select')",
+        "loaded_invoice_input": "#MainContent_tbInvRegExportInvoiceNo",
+        "file_input": "#MainContent_FileUpload5",
+        "submit_upload_button": "#MainContent_btnSaveInvReg",
+        "success_indicator": ".alert-success, [data-testid='upload-success']"
+      }
+    }
   },
   "api": {
     "host": "0.0.0.0",

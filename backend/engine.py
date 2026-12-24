@@ -6,11 +6,13 @@ import shutil
 import threading
 import time
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
 import requests
 
+from backend.erp_rpa import ERPPortalSession, LoginRejectedError
 from backend.store import EventBus, PipelineStore, utc_now
 from ocr import create_client, load_config, load_dotenv, parse_document, resolve_project_path
 from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename, unique_dest_path
@@ -21,25 +23,33 @@ PIPELINE_REPORT_FIELDS = [
     "status",
     "current_step",
     "error_type",
+    "retry_count",
     "invoice_numbers",
     "renamed_file",
     "output_path",
     "epicoms_status",
     "epicoms_reference",
+    "ocr_duration_ms",
+    "rpa_duration_ms",
+    "screenshot_path",
     "manual_override",
     "error_message",
     "updated_at",
 ]
 
+MONTHLY_FIELDS = ["Month", "Total runs", "Successful", "Failed", "Hours saved", "Remarks"]
+
 
 class PipelineEngine:
-    """Orchestrates folder watching, Azure OCR, BL renaming, EpicOMS injection, and manual controls."""
+    """Dual-queue RPA/OCR engine: parallel Azure OCR + dedicated persistent-session ERP upload loop."""
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self.config = config or load_config()
         paths = self.config.get("paths", {})
         pipe = self.config.get("pipeline", {})
+        retry = self.config.get("retry", {})
         watcher = self.config.get("watcher", {})
+        log_cfg = self.config.get("logging", {})
         api_cfg = self.config.get("api", {})
 
         self.watch_dir = resolve_project_path(paths.get("input_dir", "../BL Scaning Document"))
@@ -52,10 +62,23 @@ class PipelineEngine:
         self.filename_prefix = str(pipe.get("filename_prefix", "BL-"))
         self.move_files = bool(pipe.get("move_files", False))
         self.workers = max(1, int(pipe.get("workers", 4)))
+
+        self.ocr_max_attempts = max(1, int(retry.get("ocr_max_attempts", 2)))
+        self.rpa_max_attempts = max(1, int(retry.get("rpa_max_attempts", 3)))
+        self.backoff_base_seconds = max(0.0, float(retry.get("backoff_base_seconds", 3.0)))
+        self.pause_on_auth_failure = bool(retry.get("pause_on_auth_failure", True))
+
         self.poll_interval = float(watcher.get("poll_interval_seconds", 3))
-        self.stability_wait = float(watcher.get("stability_wait_seconds", 0.5))
+        self.stability_wait = float(watcher.get("stability_wait_seconds", 1.0))
         self.default_scan_existing = bool(watcher.get("scan_existing_on_start", False))
+
+        self.log_max_bytes = int(log_cfg.get("max_bytes", 5 * 1024 * 1024))
+        self.log_backup_count = int(log_cfg.get("backup_count", 10))
+
         self.epicoms_cfg = self.config.get("epicoms", {})
+        self.rpa_idle_close_seconds = float(
+            self.epicoms_cfg.get("rpa", {}).get("session_idle_close_seconds", 120)
+        )
 
         self.success_dir.mkdir(parents=True, exist_ok=True)
         self.fail_dir.mkdir(parents=True, exist_ok=True)
@@ -68,23 +91,39 @@ class PipelineEngine:
 
         self._state_lock = threading.RLock()
         self._fs_lock = threading.Lock()
+        self._rpa_lock = threading.Lock()
+        self._scan_lock = threading.Lock()
         self._state = "IDLE"
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
-        self._work_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+
+        # Dual queues: parallel OCR workers never stall behind serialized single-session ERP RPA uploads
+        self._ocr_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._rpa_queue: queue.Queue[str] = queue.Queue()
+        self._in_queue: set[str] = set()
+
         self._seen_on_start: set[str] = set()
+        self._pending_files: dict[Path, tuple[int, int, float]] = {}
+
         self._watcher_thread: threading.Thread | None = None
-        self._worker_threads: list[threading.Thread] = []
+        self._ocr_threads: list[threading.Thread] = []
+        self._rpa_thread: threading.Thread | None = None
+        self._rpa_session: ERPPortalSession | None = None
+
         self._client = None
         self._deployment: str | None = None
 
     def _build_file_logger(self) -> logging.Logger:
-        stamp = datetime.now().strftime("%Y%m%d")
-        log_file = self.logs_dir / f"backend_pipeline_{stamp}.log"
+        log_file = self.logs_dir / "backend_pipeline.log"
         logger = logging.getLogger(f"backend_pipeline_{id(self)}")
         logger.setLevel(logging.INFO)
         logger.propagate = False
-        handler = logging.FileHandler(log_file, encoding="utf-8")
+        handler = RotatingFileHandler(
+            log_file,
+            maxBytes=self.log_max_bytes,
+            backupCount=self.log_backup_count,
+            encoding="utf-8",
+        )
         handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
         logger.addHandler(handler)
         return logger
@@ -173,16 +212,11 @@ class PipelineEngine:
         stat = path.stat()
         return f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
 
-    def _is_file_stable(self, path: Path) -> bool:
-        try:
-            first_size = path.stat().st_size
-            if first_size <= 0:
-                return False
-            if self.stability_wait > 0:
-                time.sleep(self.stability_wait)
-            return path.exists() and path.stat().st_size == first_size
-        except OSError:
-            return False
+    def _sleep_interruptible(self, seconds: float) -> bool:
+        """Sleep up to `seconds`, returning False early if pipeline stop was requested."""
+        if seconds <= 0:
+            return not self._stop_event.is_set()
+        return not self._stop_event.wait(seconds)
 
     # ---------- Pipeline Lifecycle Controls ----------
 
@@ -204,8 +238,8 @@ class PipelineEngine:
 
             should_scan = self.default_scan_existing if scan_existing is None else scan_existing
             self._seen_on_start.clear()
+            self._pending_files.clear()
             if not should_scan:
-                # Baseline existing PDFs so watcher only triggers on newly dropped files unless scan_existing=True
                 for pdf in self.watch_dir.iterdir():
                     if pdf.is_file() and pdf.suffix.lower() == ".pdf":
                         try:
@@ -217,31 +251,46 @@ class PipelineEngine:
             self._pause_event.set()
             self._state = "RUNNING"
 
-            self._worker_threads = [
-                threading.Thread(target=self._worker_loop, name=f"ocr-worker-{i+1}", daemon=True)
+            self._ocr_threads = [
+                threading.Thread(target=self._ocr_worker_loop, name=f"ocr-worker-{i+1}", daemon=True)
                 for i in range(self.workers)
             ]
-            for t in self._worker_threads:
+            for t in self._ocr_threads:
                 t.start()
+
+            self._rpa_thread = threading.Thread(target=self._rpa_worker_loop, name="erp-rpa-worker", daemon=True)
+            self._rpa_thread.start()
 
             self._watcher_thread = threading.Thread(target=self._watcher_loop, name="folder-watcher", daemon=True)
             self._watcher_thread.start()
 
+        recovered = self._recover_unfinished_jobs()
         self._emit(
             "pipeline_state",
             "PIPELINE_STARTED",
-            f"Pipeline started watching {self.watch_dir} (scan_existing={should_scan}, workers={self.workers})",
-            details={"watch_dir": str(self.watch_dir), "scan_existing": should_scan},
+            f"Pipeline started watching {self.watch_dir} (scan_existing={should_scan}, workers={self.workers}, recovered={recovered})",
+            details={"watch_dir": str(self.watch_dir), "scan_existing": should_scan, "recovered": recovered},
         )
         return self.get_status()
 
-    def pause(self) -> dict[str, Any]:
+    def _recover_unfinished_jobs(self) -> int:
+        recovered = 0
+        for job in self.store.list_incomplete_jobs():
+            job_id = job["job_id"]
+            if job.get("renamed_file") and job.get("output_path") and Path(job["output_path"]).is_file():
+                self._enqueue_rpa(job_id)
+            else:
+                self._enqueue_ocr(job_id, "OCR")
+            recovered += 1
+        return recovered
+
+    def pause(self, reason: str = "Pipeline paused; in-flight steps will finish cleanly.") -> dict[str, Any]:
         with self._state_lock:
             if self._state != "RUNNING":
                 return self.get_status()
             self._pause_event.clear()
             self._state = "PAUSED"
-        self._emit("pipeline_state", "PIPELINE_PAUSED", "Pipeline paused; in-flight steps will finish cleanly.")
+        self._emit("pipeline_state", "PIPELINE_PAUSED", reason, level="WARNING")
         return self.get_status()
 
     def resume(self) -> dict[str, Any]:
@@ -260,15 +309,22 @@ class PipelineEngine:
             self._state = "STOPPING"
             self._stop_event.set()
             self._pause_event.set()
-            threads = ([self._watcher_thread] if self._watcher_thread else []) + list(self._worker_threads)
+            threads = (
+                ([self._watcher_thread] if self._watcher_thread else [])
+                + ([self._rpa_thread] if self._rpa_thread else [])
+                + list(self._ocr_threads)
+            )
 
         for t in threads:
             if t and t.is_alive():
-                t.join(timeout=5.0)
+                t.join(timeout=8.0)
 
+        self._close_rpa_session()
         with self._state_lock:
             self._watcher_thread = None
-            self._worker_threads = []
+            self._rpa_thread = None
+            self._ocr_threads = []
+            self._in_queue.clear()
             self._state = "IDLE"
 
         self._emit("pipeline_state", "PIPELINE_STOPPED", "Pipeline stopped.")
@@ -281,33 +337,71 @@ class PipelineEngine:
             handler.close()
             self._logger.removeHandler(handler)
 
-    # ---------- Folder Watching & Enqueueing ----------
+    def _close_rpa_session(self) -> None:
+        with self._rpa_lock:
+            if self._rpa_session is not None:
+                self._rpa_session.close()
+                self._rpa_session = None
 
-    def scan_folder(self, include_existing: bool = True, max_files: int | None = None) -> list[dict[str, Any]]:
+    # ---------- Folder Watching & Stability Check ----------
+
+    def scan_folder(
+        self,
+        include_existing: bool = True,
+        max_files: int | None = None,
+        non_blocking_stability: bool = False,
+    ) -> list[dict[str, Any]]:
         if not self.watch_dir.is_dir():
             raise FileNotFoundError(f"Watch folder not found: {self.watch_dir}")
 
-        pdfs = sorted(
-            (p for p in self.watch_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
-            key=lambda p: p.name.lower(),
-        )
-        detected: list[dict[str, Any]] = []
-        for pdf in pdfs:
-            if max_files is not None and len(detected) >= max_files:
-                break
-            try:
-                fp = self._fingerprint(pdf)
-            except OSError:
-                continue
-            if not include_existing and fp in self._seen_on_start:
-                continue
-            if self.store.has_fingerprint(fp):
-                continue
-            if not self._is_file_stable(pdf):
-                continue
-            job = self._enqueue_pdf(pdf, fp, trigger="folder_watcher" if not include_existing else "manual_scan")
-            detected.append(job)
-        return detected
+        with self._scan_lock:
+            pdfs = sorted(
+                (p for p in self.watch_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+                key=lambda p: p.name.lower(),
+            )
+            now = time.monotonic()
+            active_paths = set(pdfs)
+            for stale in list(self._pending_files):
+                if stale not in active_paths:
+                    self._pending_files.pop(stale, None)
+
+            detected: list[dict[str, Any]] = []
+            for pdf in pdfs:
+                if max_files is not None and len(detected) >= max_files:
+                    break
+                try:
+                    stat = pdf.stat()
+                    if stat.st_size <= 0:
+                        continue
+                    fp = f"{pdf.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+                except OSError:
+                    continue
+
+                if not include_existing and fp in self._seen_on_start:
+                    continue
+                if self.store.has_fingerprint(fp):
+                    self._pending_files.pop(pdf, None)
+                    continue
+
+                if non_blocking_stability and self.stability_wait > 0:
+                    prev = self._pending_files.get(pdf)
+                    if prev is None or prev[0] != stat.st_size or prev[1] != stat.st_mtime_ns:
+                        self._pending_files[pdf] = (stat.st_size, stat.st_mtime_ns, now)
+                        continue
+                    if (now - prev[2]) < self.stability_wait:
+                        continue
+                    self._pending_files.pop(pdf, None)
+                elif self.stability_wait > 0:
+                    time.sleep(self.stability_wait)
+                    try:
+                        if not pdf.exists() or pdf.stat().st_size != stat.st_size:
+                            continue
+                    except OSError:
+                        continue
+
+                job = self._enqueue_pdf(pdf, fp, trigger="folder_watcher" if not include_existing else "manual_scan")
+                detected.append(job)
+            return detected
 
     def enqueue_single_file(self, file_path: Path, force: bool = False) -> dict[str, Any]:
         if not file_path.is_file():
@@ -318,8 +412,7 @@ class PipelineEngine:
         fp = self._fingerprint(file_path)
         if force:
             fp = f"{fp}|manual|{time.time_ns()}"
-        job = self._enqueue_pdf(file_path, fp, trigger="api_trigger")
-        return job
+        return self._enqueue_pdf(file_path, fp, trigger="api_trigger")
 
     def _enqueue_pdf(self, pdf: Path, fingerprint: str, trigger: str) -> dict[str, Any]:
         job = self.store.create_job(source_file=pdf.name, source_path=str(pdf.resolve()), fingerprint=fingerprint)
@@ -331,19 +424,38 @@ class PipelineEngine:
             job_updates={"status": "QUEUED"},
             metadata={"trigger": trigger, "source_path": str(pdf.resolve()), "size_bytes": pdf.stat().st_size},
         )
-        self._dispatch(job["job_id"], start_from="OCR")
+        self._enqueue_ocr(job["job_id"], start_from="OCR")
         return self.store.get_job(job["job_id"], include_steps=True)  # type: ignore[return-value]
 
-    def _dispatch(self, job_id: str, start_from: str) -> None:
+    def _enqueue_ocr(self, job_id: str, start_from: str) -> None:
         if self.state in {"RUNNING", "PAUSED"}:
-            self._work_queue.put((job_id, start_from))
+            with self._state_lock:
+                if job_id in self._in_queue:
+                    return
+                self._in_queue.add(job_id)
+            self._ocr_queue.put((job_id, start_from))
         else:
-            # Allow on-demand API file processing/retries even when folder watcher is IDLE
             threading.Thread(
-                target=self._process_job,
-                args=(job_id, start_from, False),
+                target=self._run_full_on_demand,
+                args=(job_id, start_from),
                 daemon=True,
             ).start()
+
+    def _enqueue_rpa(self, job_id: str) -> None:
+        if self.state in {"RUNNING", "PAUSED"}:
+            self._rpa_queue.put(job_id)
+        else:
+            threading.Thread(
+                target=self._inject_to_epicoms_with_retry,
+                args=(job_id, False, None),
+                daemon=True,
+            ).start()
+
+    def _run_full_on_demand(self, job_id: str, start_from: str) -> None:
+        if self._process_ocr_and_rename(job_id, start_from, respect_pause=False):
+            self._inject_to_epicoms_with_retry(job_id, respect_pause=False, shared_session=None)
+
+    # ---------- Worker Loops ----------
 
     def _watcher_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -351,24 +463,65 @@ class PipelineEngine:
                 self._stop_event.wait(0.5)
                 continue
             try:
-                self.scan_folder(include_existing=False)
+                self.scan_folder(include_existing=False, non_blocking_stability=True)
             except Exception as exc:
                 self._emit("pipeline_error", "WATCHER_ERROR", f"Folder scan error: {exc}", level="ERROR")
             self._stop_event.wait(self.poll_interval)
 
-    def _worker_loop(self) -> None:
+    def _ocr_worker_loop(self) -> None:
         while not self._stop_event.is_set():
             if not self._pause_event.is_set():
                 self._stop_event.wait(0.5)
                 continue
             try:
-                job_id, start_from = self._work_queue.get(timeout=0.5)
+                job_id, start_from = self._ocr_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                self._process_job(job_id, start_from, respect_pause=True)
+                ready_for_rpa = self._process_ocr_and_rename(job_id, start_from, respect_pause=True)
+                if ready_for_rpa and not self._stop_event.is_set():
+                    self._rpa_queue.put(job_id)
             finally:
-                self._work_queue.task_done()
+                with self._state_lock:
+                    self._in_queue.discard(job_id)
+                self._ocr_queue.task_done()
+
+    def _rpa_worker_loop(self) -> None:
+        last_activity = time.monotonic()
+        while not self._stop_event.is_set():
+            if not self._pause_event.is_set():
+                self._stop_event.wait(0.5)
+                continue
+            try:
+                job_id = self._rpa_queue.get(timeout=0.5)
+            except queue.Empty:
+                # Release Edge RAM when idle beyond configured threshold
+                if (
+                    self._rpa_session is not None
+                    and self._rpa_session.is_open
+                    and (time.monotonic() - last_activity) >= self.rpa_idle_close_seconds
+                ):
+                    self._close_rpa_session()
+                    self._emit("pipeline_state", "RPA_SESSION_CLOSED", "Closed idle Edge RPA session to free memory.")
+                continue
+            try:
+                last_activity = time.monotonic()
+                session = self._get_or_create_rpa_session() if self._epicoms_mode() == "rpa" else None
+                self._inject_to_epicoms_with_retry(job_id, respect_pause=True, shared_session=session)
+                last_activity = time.monotonic()
+            finally:
+                self._rpa_queue.task_done()
+
+        self._close_rpa_session()
+
+    def _epicoms_mode(self) -> str:
+        return str(self.epicoms_cfg.get("mode", "mock")).lower()
+
+    def _get_or_create_rpa_session(self) -> ERPPortalSession:
+        with self._rpa_lock:
+            if self._rpa_session is None:
+                self._rpa_session = ERPPortalSession(self.config)
+            return self._rpa_session
 
     def _wait_if_paused(self, job_id: str, respect_pause: bool) -> bool:
         if not respect_pause:
@@ -381,16 +534,16 @@ class PipelineEngine:
                 self.store.update_job(job_id, status="RUNNING")
         return not self._stop_event.is_set()
 
-    # ---------- Core Stage Execution ----------
+    # ---------- Stage 1-3: OCR (with Retry) -> Validate -> Rename ----------
 
-    def _process_job(self, job_id: str, start_from: str = "OCR", respect_pause: bool = True) -> dict[str, Any]:
+    def _process_ocr_and_rename(self, job_id: str, start_from: str, respect_pause: bool) -> bool:
         job = self.store.get_job(job_id)
         if not job:
-            raise KeyError(f"Job not found: {job_id}")
+            return False
 
         if start_from == "OCR":
             if not self._wait_if_paused(job_id, respect_pause):
-                return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
+                return False
 
             source_path = self._resolve_existing_pdf(job)
             self._record_step(
@@ -400,48 +553,80 @@ class PipelineEngine:
                 message=f"Starting Azure OpenAI OCR for '{job['source_file']}'",
                 job_updates={"status": "RUNNING", "error_type": "", "error_message": ""},
             )
-            self._record_step(
-                job_id,
-                step="OCR_RUNNING",
-                step_status="running",
-                message=f"OCR currently running for '{job['source_file']}'",
-                metadata={"deployment": self.config.get("azure", {}).get("deployment")},
-            )
 
-            t0 = time.monotonic()
-            try:
-                client, deployment = self._get_azure_client()
-                extracted = parse_document(source_path, InvoiceExtraction, INVOICE_PROMPT, client, deployment)
-                duration_ms = int((time.monotonic() - t0) * 1000)
-                invoices = extracted.invoice_numbers
+            invoices: list[str] | None = None
+            last_exc: Exception | None = None
+            ocr_t0 = time.monotonic()
+
+            for attempt in range(1, self.ocr_max_attempts + 1):
+                if not self._wait_if_paused(job_id, respect_pause):
+                    return False
+
                 self._record_step(
                     job_id,
-                    step="EXTRACTION_LOGGED",
-                    step_status="completed",
-                    message=f"Extracted invoice number(s): {invoices or 'NONE'} ({duration_ms} ms)",
-                    job_updates={"invoice_numbers": invoices},
-                    metadata={"invoice_numbers": invoices},
-                    duration_ms=duration_ms,
+                    step="OCR_RUNNING" if attempt == 1 else "OCR_RETRYING",
+                    step_status="running",
+                    message=(
+                        f"OCR currently running for '{job['source_file']}'"
+                        if attempt == 1
+                        else f"Retrying OCR for '{job['source_file']}' (attempt {attempt}/{self.ocr_max_attempts})"
+                    ),
+                    level="INFO" if attempt == 1 else "WARNING",
+                    metadata={"attempt": attempt, "max_attempts": self.ocr_max_attempts},
                 )
-            except Exception as exc:
-                duration_ms = int((time.monotonic() - t0) * 1000)
+                try:
+                    client, deployment = self._get_azure_client()
+                    extracted = parse_document(source_path, InvoiceExtraction, INVOICE_PROMPT, client, deployment)
+                    invoices = extracted.invoice_numbers
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < self.ocr_max_attempts:
+                        self.store.increment_retry(job_id)
+                        wait_s = self.backoff_base_seconds * (2 ** (attempt - 1))
+                        self._emit(
+                            "step_update",
+                            "OCR_RETRYING",
+                            f"OCR attempt {attempt} failed ({exc}); backing off {wait_s:.1f}s before retry",
+                            level="WARNING",
+                            job=self.store.get_job(job_id),
+                            details={"attempt": attempt, "backoff_seconds": wait_s},
+                        )
+                        if not self._sleep_interruptible(wait_s):
+                            return False
+
+            ocr_ms = int((time.monotonic() - ocr_t0) * 1000)
+            if last_exc is not None:
                 self._record_step(
                     job_id,
                     step="EXTRACTION_LOGGED",
                     step_status="failed",
-                    message=f"OCR failed: {exc}",
+                    message=f"OCR failed after {self.ocr_max_attempts} attempt(s): {last_exc}",
                     level="ERROR",
-                    metadata={"error_type": "Technical"},
-                    duration_ms=duration_ms,
+                    job_updates={"ocr_duration_ms": ocr_ms},
+                    metadata={"error_type": "Technical", "attempts": self.ocr_max_attempts},
+                    duration_ms=ocr_ms,
                 )
-                self._route_to_fail(job_id, source_path, error_type="Technical", reason=str(exc))
-                return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
+                self._route_to_fail(job_id, source_path, error_type="Technical", reason=str(last_exc))
+                return False
 
-            # Validate extracted invoice number(s)
+            invoices = invoices or []
+            self._record_step(
+                job_id,
+                step="EXTRACTION_LOGGED",
+                step_status="completed",
+                message=f"Extracted invoice number(s): {invoices or 'NONE'} ({ocr_ms} ms)",
+                job_updates={"invoice_numbers": invoices, "ocr_duration_ms": ocr_ms},
+                metadata={"invoice_numbers": invoices},
+                duration_ms=ocr_ms,
+            )
+
             new_name = build_bl_filename(invoices, prefix=self.filename_prefix, suffix=".pdf")
             if not new_name:
+                # Data exception: no invoice printed -> human in loop, do not blindly retry
                 self._route_to_fail(job_id, source_path, error_type="Data", reason="No invoice number found")
-                return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
+                return False
 
             self._record_step(
                 job_id,
@@ -454,19 +639,10 @@ class PipelineEngine:
 
         if start_from == "RENAME":
             if not self._wait_if_paused(job_id, respect_pause):
-                return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
-            ok = self._rename_to_success(job_id)
-            if not ok:
-                return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
-            start_from = "EPICOMS"
+                return False
+            return self._rename_to_success(job_id)
 
-        if start_from == "EPICOMS":
-            if not self._wait_if_paused(job_id, respect_pause):
-                return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
-            self._inject_to_epicoms(job_id)
-
-        self._sync_reports()
-        return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
+        return True
 
     def _resolve_existing_pdf(self, job: dict[str, Any]) -> Path:
         candidates = [Path(job["source_path"])]
@@ -499,14 +675,13 @@ class PipelineEngine:
             },
             metadata={"error_type": error_type, "fail_path": str(dest), "reason": reason},
         )
-        self._sync_reports(write_failure_snapshot=True)
+        self._sync_reports(write_failure_report=True)
 
     def _rename_to_success(self, job_id: str) -> bool:
         job = self.store.get_job(job_id)
         if not job:
             return False
-        invoices = job["invoice_numbers"]
-        new_name = build_bl_filename(invoices, prefix=self.filename_prefix, suffix=".pdf")
+        new_name = build_bl_filename(job["invoice_numbers"], prefix=self.filename_prefix, suffix=".pdf")
         if not new_name:
             self._record_step(
                 job_id,
@@ -516,6 +691,7 @@ class PipelineEngine:
                 level="WARNING",
                 job_updates={"status": "FAIL", "error_type": "Data", "error_message": "Invalid invoice number"},
             )
+            self._sync_reports(write_failure_report=True)
             return False
 
         self._record_step(
@@ -535,7 +711,6 @@ class PipelineEngine:
                 is_from_fail = source_path.parent.resolve() == self.fail_dir.resolve()
                 transfer = shutil.move if (self.move_files or is_from_fail) else shutil.copy2
                 transfer(str(source_path), str(dest))
-                # Clean up stale copy left in fail/ when rescuing via manual override in copy mode
                 if (
                     old_fail_copy
                     and old_fail_copy.is_file()
@@ -570,15 +745,26 @@ class PipelineEngine:
                 job_updates={"status": "FAIL", "error_type": "Technical", "error_message": str(exc)},
                 duration_ms=duration_ms,
             )
-            self._sync_reports(write_failure_snapshot=True)
+            self._sync_reports(write_failure_report=True)
             return False
 
-    def _inject_to_epicoms(self, job_id: str) -> None:
+    # ---------- Stage 4: EpicOMS / ERP RPA Injection (with Smart Retries & Auth Circuit Breaker) ----------
+
+    def _inject_to_epicoms_with_retry(
+        self,
+        job_id: str,
+        respect_pause: bool,
+        shared_session: ERPPortalSession | None,
+    ) -> None:
+        if not self._wait_if_paused(job_id, respect_pause):
+            return
         job = self.store.get_job(job_id)
         if not job or not job.get("output_path"):
             return
+
         file_path = Path(job["output_path"])
-        mode = str(self.epicoms_cfg.get("mode", "mock")).lower()
+        mode = self._epicoms_mode()
+        max_attempts = self.rpa_max_attempts if mode in {"rpa", "http"} else 1
 
         self._record_step(
             job_id,
@@ -590,37 +776,60 @@ class PipelineEngine:
         )
 
         t0 = time.monotonic()
-        try:
-            if mode == "http":
-                endpoint = str(self.epicoms_cfg.get("endpoint_url", "")).strip()
-                if not endpoint:
-                    raise ValueError("epicoms.endpoint_url is empty in Config/config.json")
-                load_dotenv()
-                api_key = os.environ.get(str(self.epicoms_cfg.get("api_key_env_var", "EPICOMS_API_KEY")))
-                headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-                timeout = float(self.epicoms_cfg.get("timeout_seconds", 30))
-                with file_path.open("rb") as fh:
-                    resp = requests.post(
-                        endpoint,
-                        headers=headers,
-                        files={"file": (file_path.name, fh, "application/pdf")},
-                        data={
-                            "invoice_number": "; ".join(job["invoice_numbers"]),
-                            "bl_filename": file_path.name,
-                            "source_file": job["source_file"],
-                            "job_id": job_id,
-                        },
-                        timeout=timeout,
-                    )
-                resp.raise_for_status()
-                body = resp.json() if "application/json" in resp.headers.get("content-type", "") else {}
-                ref = str(body.get("reference_id") or body.get("id") or f"HTTP-{resp.status_code}")
-            else:
-                # shortcut: mock EpicOMS injector when epicoms.mode=='mock'; switch to mode='http' + endpoint_url + EPICOMS_API_KEY for live EpicOMS
-                first_inv = job["invoice_numbers"][0] if job["invoice_numbers"] else "UNKNOWN"
-                ref = f"MOCK-EPICOM-{first_inv}-{job_id[:6]}"
+        last_exc: Exception | None = None
+        last_shot: str | None = None
+        ref: str | None = None
 
-            duration_ms = int((time.monotonic() - t0) * 1000)
+        for attempt in range(1, max_attempts + 1):
+            if not self._wait_if_paused(job_id, respect_pause):
+                return
+            if attempt > 1:
+                self._record_step(
+                    job_id,
+                    step="RPA_RETRYING",
+                    step_status="running",
+                    message=f"Retrying EpicOMS {mode.upper()} injection for '{file_path.name}' (attempt {attempt}/{max_attempts})",
+                    level="WARNING",
+                    metadata={"mode": mode, "attempt": attempt, "max_attempts": max_attempts},
+                )
+            try:
+                ref, last_shot = self._execute_epicoms_once(job_id, job, file_path, mode, shared_session)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                last_shot = getattr(exc, "screenshot_path", last_shot)
+                retryable = getattr(exc, "retryable", not isinstance(exc, ValueError))
+
+                # Auth circuit breaker: never hammer ERP login with bad credentials and lock out the account
+                if isinstance(exc, LoginRejectedError):
+                    if shared_session is not None:
+                        shared_session.close()
+                    if self.pause_on_auth_failure and self.state == "RUNNING":
+                        self.pause("Auto-paused pipeline: ERP login rejected (auth circuit breaker).")
+                    break
+
+                if not retryable or attempt >= max_attempts:
+                    break
+
+                # Transient technical error: reset RPA browser session and back off before retrying
+                self.store.increment_retry(job_id)
+                if shared_session is not None:
+                    shared_session.close()
+                wait_s = self.backoff_base_seconds * (2 ** (attempt - 1))
+                self._emit(
+                    "step_update",
+                    "RPA_RETRYING",
+                    f"EpicOMS {mode.upper()} attempt {attempt} failed ({exc}); backing off {wait_s:.1f}s",
+                    level="WARNING",
+                    job=self.store.get_job(job_id),
+                    details={"attempt": attempt, "backoff_seconds": wait_s, "screenshot_path": last_shot},
+                )
+                if not self._sleep_interruptible(wait_s):
+                    return
+
+        rpa_ms = int((time.monotonic() - t0) * 1000)
+        if last_exc is None and ref is not None:
             self._record_step(
                 job_id,
                 step="EPICOM_INJECTED",
@@ -630,30 +839,99 @@ class PipelineEngine:
                     "status": "SUCCESS",
                     "epicoms_status": "INJECTED",
                     "epicoms_reference": ref,
+                    "rpa_duration_ms": rpa_ms,
+                    "screenshot_path": last_shot,
                     "error_type": "",
                     "error_message": "",
                 },
-                metadata={"mode": mode, "epicoms_reference": ref},
-                duration_ms=duration_ms,
+                metadata={"mode": mode, "epicoms_reference": ref, "screenshot_path": last_shot},
+                duration_ms=rpa_ms,
             )
-        except Exception as exc:
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            self._record_step(
-                job_id,
-                step="EPICOM_FAILED",
-                step_status="failed",
-                message=f"EpicOMS injection failed: {exc}",
-                level="ERROR",
-                job_updates={
-                    "status": "FAIL",
-                    "epicoms_status": "FAILED",
-                    "error_type": "Technical",
-                    "error_message": str(exc),
-                },
-                metadata={"mode": mode, "error_type": "Technical"},
-                duration_ms=duration_ms,
-            )
-            self._sync_reports(write_failure_snapshot=True)
+            self._sync_reports(write_failure_report=False)
+            return
+
+        err_type = getattr(last_exc, "error_type", "Technical")
+        self._record_step(
+            job_id,
+            step="EPICOM_FAILED",
+            step_status="failed",
+            message=f"EpicOMS injection failed ({err_type}): {last_exc}",
+            level="WARNING" if err_type == "Data" else "ERROR",
+            job_updates={
+                "status": "FAIL",
+                "epicoms_status": "FAILED",
+                "error_type": err_type,
+                "error_message": str(last_exc),
+                "rpa_duration_ms": rpa_ms,
+                "screenshot_path": last_shot,
+            },
+            metadata={"mode": mode, "error_type": err_type, "screenshot_path": last_shot},
+            duration_ms=rpa_ms,
+        )
+        self._sync_reports(write_failure_report=True)
+
+    def _execute_epicoms_once(
+        self,
+        job_id: str,
+        job: dict[str, Any],
+        file_path: Path,
+        mode: str,
+        shared_session: ERPPortalSession | None,
+    ) -> tuple[str, str | None]:
+        first_inv = job["invoice_numbers"][0] if job["invoice_numbers"] else ""
+
+        if mode == "rpa":
+            def on_rpa_step(rpa_step: str, msg: str, meta: dict[str, Any]) -> None:
+                self._record_step(
+                    job_id,
+                    step=rpa_step,
+                    step_status="running",
+                    message=msg,
+                    job_updates={"status": "RUNNING", "epicoms_status": "INJECTING"},
+                    metadata={"mode": "rpa", **meta},
+                )
+
+            with self._rpa_lock:
+                owns_session = shared_session is None
+                session = shared_session or ERPPortalSession(self.config)
+                try:
+                    res = session.upload_bl(
+                        pdf_path=file_path,
+                        invoice_number=first_inv,
+                        on_step=on_rpa_step,
+                    )
+                    return str(res["reference_id"]), res.get("screenshot_path")
+                finally:
+                    if owns_session:
+                        session.close()
+
+        if mode == "http":
+            endpoint = str(self.epicoms_cfg.get("endpoint_url", "")).strip()
+            if not endpoint:
+                raise ValueError("epicoms.endpoint_url is empty in Config/config.json")
+            load_dotenv()
+            api_key = os.environ.get(str(self.epicoms_cfg.get("api_key_env_var", "EPICOMS_API_KEY")))
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            timeout = float(self.epicoms_cfg.get("timeout_seconds", 30))
+            with file_path.open("rb") as fh:
+                resp = requests.post(
+                    endpoint,
+                    headers=headers,
+                    files={"file": (file_path.name, fh, "application/pdf")},
+                    data={
+                        "invoice_number": "; ".join(job["invoice_numbers"]),
+                        "bl_filename": file_path.name,
+                        "source_file": job["source_file"],
+                        "job_id": job_id,
+                    },
+                    timeout=timeout,
+                )
+            resp.raise_for_status()
+            body = resp.json() if "application/json" in resp.headers.get("content-type", "") else {}
+            return str(body.get("reference_id") or body.get("id") or f"HTTP-{resp.status_code}"), None
+
+        # shortcut: mock EpicOMS injector when epicoms.mode=='mock'; switch to mode='rpa' or 'http' for live ERP/EpicOMS
+        return f"MOCK-EPICOM-{first_inv or 'UNKNOWN'}-{job_id[:6]}", None
 
     # ---------- Manual Intervention ----------
 
@@ -687,11 +965,12 @@ class PipelineEngine:
                 },
                 metadata={"action": action_norm, "invoice_numbers": invoice_numbers, "note": note},
             )
-            if self._rename_to_success(job_id) and proceed_to_epicoms:
-                self._inject_to_epicoms(job_id)
-            elif not proceed_to_epicoms:
-                self.store.update_job(job_id, status="SUCCESS", epicoms_status="SKIPPED")
-            self._sync_reports()
+            if self._rename_to_success(job_id):
+                if proceed_to_epicoms:
+                    self._inject_to_epicoms_with_retry(job_id, respect_pause=False, shared_session=None)
+                else:
+                    self.store.update_job(job_id, status="SUCCESS", epicoms_status="SKIPPED")
+                    self._sync_reports(write_failure_report=False)
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm == "retry_ocr":
@@ -703,7 +982,7 @@ class PipelineEngine:
                 job_updates={"status": "QUEUED", "error_type": "", "error_message": ""},
                 metadata={"action": action_norm, "note": note},
             )
-            self._dispatch(job_id, start_from="OCR")
+            self._enqueue_ocr(job_id, start_from="OCR")
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm == "retry_epicoms":
@@ -717,8 +996,7 @@ class PipelineEngine:
                 job_updates={"status": "RUNNING", "error_type": "", "error_message": ""},
                 metadata={"action": action_norm, "note": note},
             )
-            self._inject_to_epicoms(job_id)
-            self._sync_reports()
+            self._inject_to_epicoms_with_retry(job_id, respect_pause=False, shared_session=None)
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm in {"skip", "mark_failed"}:
@@ -738,14 +1016,21 @@ class PipelineEngine:
                 },
                 metadata={"action": action_norm, "note": note},
             )
-            self._sync_reports(write_failure_snapshot=(target_status == "FAIL"))
+            self._sync_reports(write_failure_report=(target_status == "FAIL"))
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         raise ValueError(f"Unsupported action '{action}'. Use override_invoice, retry_ocr, retry_epicoms, skip, or mark_failed.")
 
-    # ---------- Reporting & Status ----------
+    # ---------- Governance Reporting & Live Status ----------
 
-    def _sync_reports(self, write_failure_snapshot: bool = False) -> None:
+    @staticmethod
+    def _write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
+        with path.open("w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+
+    def _sync_reports(self, write_failure_report: bool = False) -> None:
         jobs = self.store.list_jobs(limit=5000)
         rows = [
             {
@@ -754,11 +1039,15 @@ class PipelineEngine:
                 "status": j["status"],
                 "current_step": j["current_step"],
                 "error_type": j["error_type"],
+                "retry_count": j["retry_count"],
                 "invoice_numbers": "; ".join(j["invoice_numbers"]),
                 "renamed_file": j["renamed_file"] or "",
                 "output_path": j["output_path"] or "",
                 "epicoms_status": j["epicoms_status"],
                 "epicoms_reference": j["epicoms_reference"] or "",
+                "ocr_duration_ms": "" if j["ocr_duration_ms"] is None else j["ocr_duration_ms"],
+                "rpa_duration_ms": "" if j["rpa_duration_ms"] is None else j["rpa_duration_ms"],
+                "screenshot_path": j["screenshot_path"] or "",
                 "manual_override": j["manual_override"],
                 "error_message": j["error_message"],
                 "updated_at": j["updated_at"],
@@ -766,21 +1055,41 @@ class PipelineEngine:
             for j in jobs
         ]
         with self._fs_lock:
-            report_path = self.reports_dir / "pipeline_report.csv"
-            with report_path.open("w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.DictWriter(f, fieldnames=PIPELINE_REPORT_FIELDS)
-                writer.writeheader()
-                writer.writerows(rows)
-
-            if write_failure_snapshot:
+            self._write_csv(self.reports_dir / "pipeline_report.csv", PIPELINE_REPORT_FIELDS, rows)
+            if write_failure_report:
                 failed = [r for r in rows if r["status"] == "FAIL"]
                 if failed:
-                    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    fail_report = self.reports_dir / f"failure_report_{stamp}.csv"
-                    with fail_report.open("w", newline="", encoding="utf-8-sig") as f:
-                        writer = csv.DictWriter(f, fieldnames=PIPELINE_REPORT_FIELDS)
-                        writer.writeheader()
-                        writer.writerows(failed)
+                    day_stamp = datetime.now().strftime("%Y%m%d")
+                    self._write_csv(self.reports_dir / f"failure_report_{day_stamp}.csv", PIPELINE_REPORT_FIELDS, failed)
+            self._update_monthly_report()
+
+    def _update_monthly_report(self) -> None:
+        ym = datetime.now().strftime("%Y-%m")
+        stats = self.store.get_monthly_stats(ym)
+        monthly_path = self.reports_dir / "Monthly_Performance_Report.csv"
+        existing: list[dict[str, str]] = []
+        if monthly_path.is_file():
+            with monthly_path.open("r", newline="", encoding="utf-8-sig") as f:
+                existing = list(csv.DictReader(f))
+
+        updated_row = {
+            "Month": ym,
+            "Total runs": str(stats["total"]),
+            "Successful": str(stats["successful"]),
+            "Failed": str(stats["failed"]),
+            "Hours saved": "TBD",
+            "Remarks": f"Auto-updated from pipeline store ({utc_now()})",
+        }
+        replaced = False
+        for i, row in enumerate(existing):
+            if row.get("Month") == ym:
+                existing[i] = updated_row
+                replaced = True
+                break
+        if not replaced:
+            existing.append(updated_row)
+
+        self._write_csv(monthly_path, MONTHLY_FIELDS, existing)
 
     def get_status(self) -> dict[str, Any]:
         summary = self.store.get_summary_counts()
@@ -794,8 +1103,12 @@ class PipelineEngine:
             "poll_interval_seconds": self.poll_interval,
             "workers": self.workers,
             "move_files": self.move_files,
-            "epicoms_mode": self.epicoms_cfg.get("mode", "mock"),
-            "queue_size": self._work_queue.qsize(),
+            "epicoms_mode": self._epicoms_mode(),
+            "rpa_dry_run": bool(self.epicoms_cfg.get("rpa", {}).get("dry_run", True)),
+            "rpa_session_active": bool(self._rpa_session and self._rpa_session.is_open),
+            "ocr_queue_size": self._ocr_queue.qsize(),
+            "rpa_queue_size": self._rpa_queue.qsize(),
+            "queue_size": self._ocr_queue.qsize() + self._rpa_queue.qsize(),
             "active_jobs": summary["active_jobs"],
             "counts": {
                 "total": summary["total"],
@@ -803,6 +1116,7 @@ class PipelineEngine:
                 "by_step": summary["by_step"],
                 "by_epicoms": summary["by_epicoms"],
                 "manual_overrides": summary["manual_overrides"],
+                "total_retries": summary["total_retries"],
             },
             "timestamp": utc_now(),
         }
