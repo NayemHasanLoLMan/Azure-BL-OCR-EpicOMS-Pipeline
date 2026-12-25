@@ -8,15 +8,17 @@
     "max_retries": 3
   },
   "paths": {
-    "input_dir": "../BL Scaning Document",
-    "success_dir": "pipeline_output/success",
-    "fail_dir": "pipeline_output/fail",
+    "input_dir": "Input",
+    "archive_dir": "Archive",
+    "success_dir": "Success",
+    "fail_dir": "Fail",
     "logs_dir": "Logs",
-    "reports_dir": "Reports"
+    "reports_dir": "Output",
+    "monthly_report_dir": "MonthlyReport"
   },
   "pipeline": {
     "filename_prefix": "BL-",
-    "move_files": false,
+    "move_files": true,
     "workers": 4,
     "max_pdf_mb": 20
   },
@@ -49,7 +51,6 @@
       "password_env_var": "ERP_PASSWORD",
       "browser_channel": "msedge",
       "headless": true,
-      "dry_run": false,
       "on_existing_bl": "fail",
       "capture_save_screenshot": true,
       "timeout_ms": 20000,
@@ -84,7 +85,9 @@
   "api": {
     "host": "0.0.0.0",
     "port": 8000,
-    "cors_origins": ["*"],
+    "cors_origins": [
+      "*"
+    ],
     "db_path": "Logs/pipeline_state.db"
   }
 }

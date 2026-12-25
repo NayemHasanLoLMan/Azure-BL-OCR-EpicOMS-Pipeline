@@ -124,7 +124,7 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
             "project_id": eng.config.get("project_id"),
             "pipeline_state": eng.state,
             "azure_deployment": eng.config.get("azure", {}).get("deployment"),
-            "epicoms_mode": eng.epicoms_cfg.get("mode", "mock"),
+            "epicoms_mode": eng.epicoms_cfg.get("mode", "rpa"),
             "watch_folder_exists": eng.watch_dir.is_dir(),
         }
 
@@ -287,16 +287,17 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
 
     @app.get("/api/v1/reports", tags=["Logs & Reports"])
     def list_reports(request: Request) -> dict[str, Any]:
-        reports_dir = get_engine(request).reports_dir
-        files = sorted(
-            (p for p in reports_dir.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".json"}),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
+        eng = get_engine(request)
+        files: list[Path] = []
+        for folder in (eng.reports_dir, eng.monthly_report_dir):
+            if folder.is_dir():
+                files.extend(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".json"})
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return {
-            "reports_dir": str(reports_dir),
+            "output_dir": str(eng.reports_dir),
+            "monthly_report_dir": str(eng.monthly_report_dir),
             "reports": [
-                {"filename": p.name, "size_bytes": p.stat().st_size, "download_url": f"/api/v1/reports/{p.name}"}
+                {"filename": p.name, "folder": p.parent.name, "size_bytes": p.stat().st_size, "download_url": f"/api/v1/reports/{p.name}"}
                 for p in files
             ],
         }
@@ -305,11 +306,12 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
     def download_report(request: Request, filename: str) -> FileResponse:
         if Path(filename).name != filename or Path(filename).suffix.lower() not in {".csv", ".json"}:
             raise HTTPException(status_code=400, detail="Invalid report filename.")
-        reports_dir = get_engine(request).reports_dir.resolve()
-        target = (reports_dir / filename).resolve()
-        if target.parent != reports_dir or not target.is_file():
-            raise HTTPException(status_code=404, detail=f"Report '{filename}' not found.")
-        return FileResponse(path=str(target), filename=target.name)
+        eng = get_engine(request)
+        for folder in (eng.reports_dir.resolve(), eng.monthly_report_dir.resolve()):
+            target = (folder / filename).resolve()
+            if target.parent == folder and target.is_file():
+                return FileResponse(path=str(target), filename=target.name)
+        raise HTTPException(status_code=404, detail=f"Report '{filename}' not found.")
 
     return app
 

@@ -14,7 +14,7 @@ from ocr import (
     create_client,
     load_config,
     parse_document,
-    resolve_project_path,
+    resolve_data_path,
     setup_run_logger,
 )
 
@@ -160,11 +160,11 @@ def main(argv: list[str] | None = None) -> int:
     paths_cfg = cfg.get("paths", {})
     pipe_cfg = cfg.get("pipeline", {})
 
-    default_input = resolve_project_path(paths_cfg.get("input_dir", "../BL Scaning Document"))
-    default_success = resolve_project_path(paths_cfg.get("success_dir", "pipeline_output/success"))
-    default_fail = resolve_project_path(paths_cfg.get("fail_dir", "pipeline_output/fail"))
-    default_reports = resolve_project_path(paths_cfg.get("reports_dir", "Reports"))
-    default_logs = resolve_project_path(paths_cfg.get("logs_dir", "Logs"))
+    default_input = resolve_data_path(paths_cfg.get("input_dir", "Input"))
+    default_success = resolve_data_path(paths_cfg.get("success_dir", "Success"))
+    default_fail = resolve_data_path(paths_cfg.get("fail_dir", "Fail"))
+    default_reports = resolve_data_path(paths_cfg.get("reports_dir", "Output"))
+    default_logs = resolve_data_path(paths_cfg.get("logs_dir", "Logs"))
     default_workers = int(pipe_cfg.get("workers", 4))
     default_move = bool(pipe_cfg.get("move_files", False))
     prefix = str(pipe_cfg.get("filename_prefix", "BL-"))

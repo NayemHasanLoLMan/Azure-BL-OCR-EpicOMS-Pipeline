@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin
 
-from ocr import load_config, load_dotenv, resolve_project_path
+from ocr import load_config, load_dotenv, resolve_data_path
 
 StepCallback = Callable[[str, str, dict[str, Any]], None]
 
@@ -120,15 +120,6 @@ def _safe_screenshot(page, screenshots_dir: Path, prefix: str, label: str) -> st
         return None
 
 
-def _wait_until_browser_closed(page) -> None:
-    print("Browser kept open for verification. Close the Edge window when done.", flush=True)
-    while not page.is_closed():
-        try:
-            page.wait_for_timeout(500)
-        except Exception:
-            break
-
-
 class ERPPortalSession:
     """Reusable single-browser Playwright session with comprehensive ERP exception guards."""
 
@@ -144,7 +135,7 @@ class ERPPortalSession:
         self.headless = bool(self.rpa_cfg.get("headless", True)) if headless is None else headless
         self.timeout_ms = int(self.rpa_cfg.get("timeout_ms", 20000))
         self.on_existing_bl = str(self.rpa_cfg.get("on_existing_bl", "fail")).strip().lower()
-        self.screenshots_dir = resolve_project_path(str(self.rpa_cfg.get("screenshots_dir", "Logs/rpa_screenshots")))
+        self.screenshots_dir = resolve_data_path(str(self.rpa_cfg.get("screenshots_dir", "Logs/rpa_screenshots")))
 
         self._pw = None
         self._browser = None
@@ -373,10 +364,8 @@ class ERPPortalSession:
         self,
         pdf_path: Path,
         invoice_number: str,
-        dry_run: bool | None = None,
         on_existing_bl: str | None = None,
         capture_success_screenshot: bool = False,
-        keep_open: bool = False,
         on_step: StepCallback | None = None,
     ) -> dict[str, Any]:
         if not pdf_path.is_file():
@@ -385,7 +374,6 @@ class ERPPortalSession:
         if not invoice_clean:
             raise ValueError("invoice_number cannot be empty.")
 
-        use_dry_run = bool(self.rpa_cfg.get("dry_run", False)) if dry_run is None else dry_run
         existing_policy = (on_existing_bl or self.on_existing_bl or "fail").strip().lower()
         save_shot_cfg = bool(self.rpa_cfg.get("capture_save_screenshot", True))
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -463,8 +451,8 @@ class ERPPortalSession:
             if on_step:
                 on_step(
                     current_step,
-                    f"Selecting invoice '{invoice_clean}' and attaching '{pdf_path.name}' (dry_run={use_dry_run})",
-                    {"pdf_file": pdf_path.name, "dry_run": use_dry_run},
+                    f"Selecting invoice '{invoice_clean}' and attaching '{pdf_path.name}'",
+                    {"pdf_file": pdf_path.name},
                 )
 
             upload_trigger = str(self.selectors.get("upload_trigger", "")).strip()
@@ -502,7 +490,6 @@ class ERPPortalSession:
                         "pdf_file": pdf_path.name,
                         "existing_bl": existing_bl,
                         "portal_url": self.portal_url,
-                        "dry_run": use_dry_run,
                         "dialog_messages": list(self._dialogs),
                         "screenshot_path": shot,
                     }
@@ -517,61 +504,56 @@ class ERPPortalSession:
             target_file_input.scroll_into_view_if_needed()
             target_file_input.set_input_files(str(pdf_path.resolve()))
 
-            if not use_dry_run:
-                current_step = "RPA_SAVE_BL"
-                submit_btn = str(self.selectors.get("submit_upload_button", "")).strip()
-                if submit_btn:
-                    if on_step:
-                        on_step(current_step, f"Saving '{pdf_path.name}' on invoice '{invoice_clean}'", {"selector": submit_btn})
-                    btn = page.locator(submit_btn).first
-                    btn.scroll_into_view_if_needed()
-                    btn.click()
-                    page.wait_for_load_state("networkidle")
-                    page.wait_for_timeout(600)
+            current_step = "RPA_SAVE_BL"
+            submit_btn = str(self.selectors.get("submit_upload_button", "")).strip()
+            if submit_btn:
+                if on_step:
+                    on_step(current_step, f"Saving '{pdf_path.name}' on invoice '{invoice_clean}'", {"selector": submit_btn})
+                btn = page.locator(submit_btn).first
+                btn.scroll_into_view_if_needed()
+                btn.click()
+                page.wait_for_load_state("networkidle")
+                page.wait_for_timeout(600)
 
-                self._assert_session_alive(current_step, invoice_clean)
+            self._assert_session_alive(current_step, invoice_clean)
 
-                err_sel = str(self.selectors.get("save_error_indicator", "")).strip()
-                page_text = " ".join(page.locator("body").inner_text().split())
-                if "error in operation" in page_text.lower() or (err_sel and page.locator(err_sel).first.is_visible()):
-                    shot = _safe_screenshot(page, self.screenshots_dir, "save_error", invoice_clean)
-                    raise SaveRejectedError(f"ERP Save returned error: {page_text[:220]}", step=current_step, screenshot_path=shot)
+            err_sel = str(self.selectors.get("save_error_indicator", "")).strip()
+            page_text = " ".join(page.locator("body").inner_text().split())
+            if "error in operation" in page_text.lower() or (err_sel and page.locator(err_sel).first.is_visible()):
+                shot = _safe_screenshot(page, self.screenshots_dir, "save_error", invoice_clean)
+                raise SaveRejectedError(f"ERP Save returned error: {page_text[:220]}", step=current_step, screenshot_path=shot)
 
-                bad_dialog = next(
-                    (
-                        d
-                        for d in self._dialogs
-                        if any(w in d.lower() for w in ("error", "failed", "invalid", "mandatory", "required", "cannot", "not allowed"))
-                    ),
-                    None,
-                )
-                if bad_dialog:
-                    shot = _safe_screenshot(page, self.screenshots_dir, "save_dialog_error", invoice_clean)
-                    raise SaveRejectedError(f"ERP Save rejected via dialog: {bad_dialog}", step=current_step, screenshot_path=shot)
+            bad_dialog = next(
+                (
+                    d
+                    for d in self._dialogs
+                    if any(w in d.lower() for w in ("error", "failed", "invalid", "mandatory", "required", "cannot", "not allowed"))
+                ),
+                None,
+            )
+            if bad_dialog:
+                shot = _safe_screenshot(page, self.screenshots_dir, "save_dialog_error", invoice_clean)
+                raise SaveRejectedError(f"ERP Save rejected via dialog: {bad_dialog}", step=current_step, screenshot_path=shot)
 
-                success_sel = str(self.selectors.get("success_indicator", "")).strip()
-                if success_sel:
-                    page.locator(success_sel).first.wait_for(state="visible")
+            success_sel = str(self.selectors.get("success_indicator", "")).strip()
+            if success_sel:
+                page.locator(success_sel).first.wait_for(state="visible")
 
             success_shot = (
-                _safe_screenshot(page, self.screenshots_dir, "dry_run" if use_dry_run else "saved", invoice_clean)
-                if (capture_success_screenshot or use_dry_run or save_shot_cfg)
+                _safe_screenshot(page, self.screenshots_dir, "saved", invoice_clean)
+                if (capture_success_screenshot or save_shot_cfg)
                 else None
             )
             stamp = datetime.now().strftime("%Y%m%d%H%M%S")
-            result = {
-                "status": "file_selected_dry_run" if use_dry_run else "uploaded",
-                "reference_id": f"RPA-{'DRY-' if use_dry_run else ''}{invoice_clean}-{stamp}",
+            return {
+                "status": "uploaded",
+                "reference_id": f"RPA-{invoice_clean}-{stamp}",
                 "invoice_number": invoice_clean,
                 "pdf_file": pdf_path.name,
                 "portal_url": self.portal_url,
-                "dry_run": use_dry_run,
                 "dialog_messages": list(self._dialogs),
                 "screenshot_path": success_shot,
             }
-            if keep_open and not self.headless:
-                _wait_until_browser_closed(page)
-            return result
         except RPAError:
             raise
         except Exception as exc:
@@ -579,43 +561,12 @@ class ERPPortalSession:
             raise RPAError(f"{current_step} failed: {exc}", step=current_step, screenshot_path=shot) from exc
 
 
-def test_erp_login(
-    config: dict[str, Any] | None = None,
-    headless: bool = False,
-    open_edit: bool = False,
-    hold_seconds: float = 0.0,
-    keep_open: bool = False,
-) -> dict[str, Any]:
-    session = ERPPortalSession(config=config, headless=headless)
-    try:
-        username, _ = session._credentials()
-        session.ensure_logged_in(username, notify=lambda s, m, _: print(f"[{s}] {m}", flush=True))
-        if open_edit:
-            session.open_edit_section(label=username, notify=lambda s, m, _: print(f"[{s}] {m}", flush=True))
-        shot = _safe_screenshot(session._page, session.screenshots_dir, "edit_screen" if open_edit else "login_ok", username)
-        result = {
-            "status": "edit_ready" if open_edit else "logged_in",
-            "url": session._page.url,
-            "title": session._page.title(),
-            "screenshot_path": shot,
-        }
-        if keep_open and not headless:
-            _wait_until_browser_closed(session._page)
-        elif hold_seconds > 0:
-            session._page.wait_for_timeout(int(hold_seconds * 1000))
-        return result
-    finally:
-        session.close()
-
-
 def upload_bl_via_rpa(
     pdf_path: Path,
     invoice_number: str,
     config: dict[str, Any] | None = None,
     headless: bool | None = None,
-    dry_run: bool | None = None,
     on_existing_bl: str | None = None,
-    keep_open: bool = False,
     capture_success_screenshot: bool = False,
     on_step: StepCallback | None = None,
 ) -> dict[str, Any]:
@@ -624,10 +575,8 @@ def upload_bl_via_rpa(
         return session.upload_bl(
             pdf_path=pdf_path,
             invoice_number=invoice_number,
-            dry_run=dry_run,
             on_existing_bl=on_existing_bl,
             capture_success_screenshot=capture_success_screenshot,
-            keep_open=keep_open,
             on_step=on_step,
         )
     finally:
@@ -636,18 +585,12 @@ def upload_bl_via_rpa(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="RPA bot: login to ERP portal, navigate to section, search invoice number, and upload BL PDF."
+        description="RPA bot: login to ERP portal, search invoice number, attach BL PDF, and Save."
     )
-    parser.add_argument("--login-only", action="store_true", help="Only open the ERP portal and test login")
-    parser.add_argument("--open-edit", action="store_true", help="Login, go to Export Invoice Register, and open Edit search")
-    parser.add_argument("--hold", type=float, default=0.0, help="Seconds to keep browser open after --login-only/--open-edit")
-    parser.add_argument("--invoice", help="Invoice number to search in the ERP portal")
-    parser.add_argument("--pdf", type=Path, help="Path to the renamed BL PDF file (defaults to pipeline_output/success/BL-<invoice>.pdf)")
-    parser.add_argument("--dry-run", action="store_true", help="Attach the BL PDF without clicking Save")
-    parser.add_argument("--save", action="store_true", help="Click Save on the ERP portal (overrides config dry_run)")
+    parser.add_argument("--invoice", required=True, help="Invoice number to search in the ERP portal")
+    parser.add_argument("--pdf", type=Path, help="Path to renamed BL PDF (defaults to Success/BL-<invoice>.pdf)")
     parser.add_argument("--on-existing-bl", choices=["fail", "skip", "overwrite"], default=None, help="Policy if Original BL is already uploaded")
-    parser.add_argument("--headed", action="store_true", help="Show browser window (useful for selector tuning)")
-    parser.add_argument("--keep-open", action="store_true", help="Keep Edge browser open until you manually close it")
+    parser.add_argument("--headed", action="store_true", help="Show Edge browser window during execution")
     parser.add_argument("--capture-success", action="store_true", help="Save confirmation screenshot on success")
     args = parser.parse_args(argv)
 
@@ -655,33 +598,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[{step}] {msg}", flush=True)
 
     try:
-        if args.login_only or args.open_edit:
-            result = test_erp_login(
-                headless=(not args.headed and not args.keep_open),
-                open_edit=args.open_edit,
-                hold_seconds=args.hold,
-                keep_open=args.keep_open,
-            )
-        else:
-            if not args.invoice:
-                parser.error("--invoice is required unless --login-only or --open-edit is set.")
-            pdf_path = args.pdf
-            if pdf_path is None:
-                cfg = load_config()
-                success_dir = resolve_project_path(cfg.get("paths", {}).get("success_dir", "pipeline_output/success"))
-                prefix = str(cfg.get("pipeline", {}).get("filename_prefix", "BL-"))
-                pdf_path = success_dir / f"{prefix}{args.invoice.strip()}.pdf"
-            dry_run_flag = True if args.dry_run else (False if args.save else None)
-            result = upload_bl_via_rpa(
-                pdf_path=pdf_path,
-                invoice_number=args.invoice,
-                headless=(False if (args.headed or args.keep_open) else None),
-                dry_run=dry_run_flag,
-                on_existing_bl=args.on_existing_bl,
-                keep_open=args.keep_open,
-                capture_success_screenshot=args.capture_success,
-                on_step=log_step,
-            )
+        pdf_path = args.pdf
+        if pdf_path is None:
+            cfg = load_config()
+            success_dir = resolve_data_path(cfg.get("paths", {}).get("success_dir", "Success"))
+            prefix = str(cfg.get("pipeline", {}).get("filename_prefix", "BL-"))
+            pdf_path = success_dir / f"{prefix}{args.invoice.strip()}.pdf"
+        result = upload_bl_via_rpa(
+            pdf_path=pdf_path,
+            invoice_number=args.invoice,
+            headless=(False if args.headed else None),
+            on_existing_bl=args.on_existing_bl,
+            capture_success_screenshot=args.capture_success,
+            on_step=log_step,
+        )
     except Exception as exc:
         shot = getattr(exc, "screenshot_path", None)
         code = getattr(exc, "error_code", "ERROR")

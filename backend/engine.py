@@ -15,7 +15,7 @@ import requests
 
 from backend.erp_rpa import ERPPortalSession, LoginRejectedError
 from backend.store import EventBus, PipelineStore, utc_now
-from ocr import InvalidDocumentError, create_client, load_config, load_dotenv, parse_document, resolve_project_path
+from ocr import InvalidDocumentError, create_client, load_config, load_dotenv, parse_document, resolve_data_path, resolve_project_path
 from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename, unique_dest_path
 
 PIPELINE_REPORT_FIELDS = [
@@ -54,11 +54,14 @@ class PipelineEngine:
         log_cfg = self.config.get("logging", {})
         api_cfg = self.config.get("api", {})
 
-        self.watch_dir = resolve_project_path(paths.get("input_dir", "../BL Scaning Document"))
-        self.success_dir = resolve_project_path(paths.get("success_dir", "pipeline_output/success"))
-        self.fail_dir = resolve_project_path(paths.get("fail_dir", "pipeline_output/fail"))
-        self.logs_dir = resolve_project_path(paths.get("logs_dir", "Logs"))
-        self.reports_dir = resolve_project_path(paths.get("reports_dir", "Reports"))
+        self.watch_dir = resolve_data_path(paths.get("input_dir", "Input"))
+        self.archive_dir = resolve_data_path(paths.get("archive_dir", "Archive"))
+        self.success_dir = resolve_data_path(paths.get("success_dir", "Success"))
+        self.fail_dir = resolve_data_path(paths.get("fail_dir", "Fail"))
+        self.logs_dir = resolve_data_path(paths.get("logs_dir", "Logs"))
+        self.reports_dir = resolve_data_path(paths.get("reports_dir", "Output"))
+        self.monthly_report_dir = resolve_data_path(paths.get("monthly_report_dir", "MonthlyReport"))
+        # Always keep SQLite state DB local so OneDrive/SharePoint file sync never corrupts WAL locks
         self.db_path = resolve_project_path(api_cfg.get("db_path", "Logs/pipeline_state.db"))
 
         self.filename_prefix = str(pipe.get("filename_prefix", "BL-"))
@@ -82,10 +85,12 @@ class PipelineEngine:
             self.epicoms_cfg.get("rpa", {}).get("session_idle_close_seconds", 120)
         )
 
+        self.archive_dir.mkdir(parents=True, exist_ok=True)
         self.success_dir.mkdir(parents=True, exist_ok=True)
         self.fail_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self.reports_dir.mkdir(parents=True, exist_ok=True)
+        self.monthly_report_dir.mkdir(parents=True, exist_ok=True)
 
         self.store = PipelineStore(self.db_path)
         self.events = EventBus()
@@ -545,7 +550,7 @@ class PipelineEngine:
         self._close_rpa_session()
 
     def _epicoms_mode(self) -> str:
-        return str(self.epicoms_cfg.get("mode", "mock")).lower()
+        return str(self.epicoms_cfg.get("mode", "rpa")).lower()
 
     def _get_or_create_rpa_session(self) -> ERPPortalSession:
         with self._rpa_lock:
@@ -755,11 +760,16 @@ class PipelineEngine:
         try:
             source_path = self._resolve_existing_pdf(job)
             old_fail_copy = Path(job["output_path"]) if job.get("output_path") else None
+            archived_path: Path | None = None
             with self._fs_lock:
                 dest = unique_dest_path(self.success_dir, new_name)
+                shutil.copy2(str(source_path), str(dest))
+                # Archive original PDF out of Input/ (or Fail/ on manual rescue) so originals are never lost
                 is_from_fail = source_path.parent.resolve() == self.fail_dir.resolve()
-                transfer = shutil.move if (self.move_files or is_from_fail) else shutil.copy2
-                transfer(str(source_path), str(dest))
+                is_from_watch = source_path.parent.resolve() == self.watch_dir.resolve()
+                if (self.move_files and is_from_watch) or is_from_fail:
+                    archived_path = unique_dest_path(self.archive_dir, source_path.name)
+                    shutil.move(str(source_path), str(archived_path))
                 if (
                     old_fail_copy
                     and old_fail_copy.is_file()
@@ -772,14 +782,15 @@ class PipelineEngine:
                 job_id,
                 step="RENAMED",
                 step_status="completed",
-                message=f"Renamed & saved to success/{dest.name}",
+                message=f"Renamed & saved to Success/{dest.name}" + (f" (archived original to Archive/{archived_path.name})" if archived_path else ""),
                 job_updates={
                     "renamed_file": dest.name,
                     "output_path": str(dest),
                     "error_type": "",
+                    "error_code": "",
                     "error_message": "",
                 },
-                metadata={"renamed_file": dest.name, "output_path": str(dest)},
+                metadata={"renamed_file": dest.name, "output_path": str(dest), "archived_path": str(archived_path) if archived_path else None},
                 duration_ms=duration_ms,
             )
             return True
@@ -1016,8 +1027,7 @@ class PipelineEngine:
             body = resp.json() if "application/json" in resp.headers.get("content-type", "") else {}
             return str(body.get("reference_id") or body.get("id") or f"HTTP-{resp.status_code}"), None, "uploaded"
 
-        # shortcut: mock EpicOMS injector when epicoms.mode=='mock'; switch to mode='rpa' or 'http' for live ERP/EpicOMS
-        return f"MOCK-EPICOM-{first_inv or 'UNKNOWN'}-{job_id[:6]}", None, "uploaded"
+        raise ValueError(f"Unsupported epicoms.mode '{mode}'. Use 'rpa' or 'http'.")
 
     # ---------- Manual Intervention ----------
 
@@ -1161,7 +1171,7 @@ class PipelineEngine:
     def _update_monthly_report(self) -> None:
         ym = datetime.now().strftime("%Y-%m")
         stats = self.store.get_monthly_stats(ym)
-        monthly_path = self.reports_dir / "Monthly_Performance_Report.csv"
+        monthly_path = self.monthly_report_dir / "Monthly_Performance_Report.csv"
         existing: list[dict[str, str]] = []
         if monthly_path.is_file():
             with monthly_path.open("r", newline="", encoding="utf-8-sig") as f:
@@ -1193,13 +1203,15 @@ class PipelineEngine:
             "project_id": self.config.get("project_id"),
             "state": self.state,
             "watch_folder": str(self.watch_dir),
+            "archive_folder": str(self.archive_dir),
             "success_folder": str(self.success_dir),
             "fail_folder": str(self.fail_dir),
+            "output_folder": str(self.reports_dir),
+            "monthly_report_folder": str(self.monthly_report_dir),
             "poll_interval_seconds": self.poll_interval,
             "workers": self.workers,
             "move_files": self.move_files,
             "epicoms_mode": self._epicoms_mode(),
-            "rpa_dry_run": bool(self.epicoms_cfg.get("rpa", {}).get("dry_run", True)),
             "rpa_session_active": bool(self._rpa_session and self._rpa_session.is_open),
             "ocr_queue_size": self._ocr_queue.qsize(),
             "rpa_queue_size": self._rpa_queue.qsize(),

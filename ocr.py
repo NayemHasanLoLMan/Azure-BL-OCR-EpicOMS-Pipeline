@@ -72,6 +72,17 @@ def resolve_project_path(raw: str) -> Path:
     return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
 
 
+def resolve_data_path(raw: str) -> Path:
+    """Resolve data/output paths under SHAREPOINT_SYNC_DIR when configured, else PROJECT_ROOT."""
+    load_dotenv()
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    base_raw = os.environ.get("SHAREPOINT_SYNC_DIR", "").strip()
+    base = Path(base_raw) if base_raw else PROJECT_ROOT
+    return (base / path).resolve()
+
+
 def load_dotenv(env_path: Path | None = None) -> None:
     path = env_path or (PROJECT_ROOT / ".env")
     if not path.is_file():
@@ -258,9 +269,9 @@ def process_path(target: Path, reports_dir: Path, logs_dir: Path, workers: int, 
 def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     paths_cfg = cfg.get("paths", {})
-    default_input = resolve_project_path(paths_cfg.get("input_dir", "../BL Scaning Document"))
-    default_reports = resolve_project_path(paths_cfg.get("reports_dir", "Reports"))
-    default_logs = resolve_project_path(paths_cfg.get("logs_dir", "Logs"))
+    default_input = resolve_data_path(paths_cfg.get("input_dir", "Input"))
+    default_reports = resolve_data_path(paths_cfg.get("reports_dir", "Output"))
+    default_logs = resolve_data_path(paths_cfg.get("logs_dir", "Logs"))
     default_workers = int(cfg.get("pipeline", {}).get("workers", 4))
 
     parser = argparse.ArgumentParser(description="Extract structured shipping fields from BL/AWB PDFs via Azure OpenAI.")
