@@ -82,6 +82,7 @@ class PipelineStore:
                     epicoms_status TEXT NOT NULL DEFAULT 'PENDING',
                     epicoms_reference TEXT,
                     error_type TEXT NOT NULL DEFAULT '',
+                    error_code TEXT NOT NULL DEFAULT '',
                     error_message TEXT NOT NULL DEFAULT '',
                     manual_override INTEGER NOT NULL DEFAULT 0,
                     retry_count INTEGER NOT NULL DEFAULT 0,
@@ -124,6 +125,7 @@ class PipelineStore:
                 r["name"] for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
             }
             for col_name, col_def in [
+                ("error_code", "TEXT NOT NULL DEFAULT ''"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("ocr_duration_ms", "INTEGER"),
                 ("rpa_duration_ms", "INTEGER"),

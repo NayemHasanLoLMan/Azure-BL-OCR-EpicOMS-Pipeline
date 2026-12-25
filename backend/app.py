@@ -28,9 +28,11 @@ PIPELINE_STAGES = [
     {"key": "RPA_LOGIN", "order": 8, "label": "ERP Portal Login", "description": "RPA bot signing into the ERP portal using service account credentials."},
     {"key": "RPA_NAVIGATE_SECTION", "order": 8, "label": "Navigate ERP Section", "description": "RPA bot opening the BL upload section in the ERP portal."},
     {"key": "RPA_SEARCH_INVOICE", "order": 8, "label": "Search Invoice", "description": "RPA bot searching the ERP portal for the extracted invoice number."},
-    {"key": "RPA_UPLOAD_BL", "order": 8, "label": "Upload BL PDF", "description": "RPA bot attaching and submitting the renamed BL PDF."},
+    {"key": "RPA_UPLOAD_BL", "order": 8, "label": "Upload BL PDF", "description": "RPA bot attaching the renamed BL PDF to Original BL*."},
+    {"key": "RPA_SAVE_BL", "order": 8, "label": "Save BL in ERP", "description": "RPA bot clicking Save and verifying ERP confirmation."},
     {"key": "RPA_RETRYING", "order": 8, "label": "ERP RPA Retrying", "description": "Auto-retrying ERP upload after resetting browser session on transient Technical error."},
     {"key": "EPICOM_INJECTED", "order": 9, "label": "EpicOMS Injected", "description": "File successfully injected into EpicOMS."},
+    {"key": "EPICOM_SKIPPED", "order": 9, "label": "EpicOMS Skipped", "description": "Skipped upload because Original BL was already uploaded on ERP."},
     {"key": "EPICOM_FAILED", "order": 9, "label": "EpicOMS Failed", "description": "EpicOMS injection failed; eligible for manual retry."},
     {"key": "MANUAL_INTERVENTION", "order": 10, "label": "Manual Intervention", "description": "Operator overrode invoice, retried a step, or skipped job."},
 ]
@@ -67,6 +69,10 @@ class InterveneRequest(BaseModel):
         default=True,
         description="When action='override_invoice', immediately inject renamed PDF into EpicOMS.",
     )
+    force_overwrite: bool = Field(
+        default=False,
+        description="When true, allows overwriting an existing Original BL already uploaded on the ERP invoice.",
+    )
 
 
 def create_app(engine: PipelineEngine | None = None) -> FastAPI:
@@ -75,9 +81,15 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        app.state.engine = engine or PipelineEngine(cfg)
+        eng = engine or PipelineEngine(cfg)
+        app.state.engine = eng
+        if cfg.get("watcher", {}).get("auto_start", False) and eng.state == "IDLE":
+            try:
+                eng.start()
+            except Exception as exc:
+                eng._emit("pipeline_error", "AUTO_START_FAILED", f"Auto-start skipped: {exc}", level="ERROR")
         yield
-        app.state.engine.shutdown()
+        eng.shutdown()
 
     app = FastAPI(
         title="Azure BL OCR & EpicOMS Pipeline API",
@@ -253,6 +265,7 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
                 invoice_numbers=body.invoice_numbers,
                 note=body.note,
                 proceed_to_epicoms=body.proceed_to_epicoms,
+                force_overwrite=body.force_overwrite,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

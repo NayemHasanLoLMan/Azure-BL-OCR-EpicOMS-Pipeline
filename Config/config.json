@@ -17,7 +17,8 @@
   "pipeline": {
     "filename_prefix": "BL-",
     "move_files": false,
-    "workers": 4
+    "workers": 4,
+    "max_pdf_mb": 20
   },
   "retry": {
     "ocr_max_attempts": 2,
@@ -26,6 +27,7 @@
     "pause_on_auth_failure": true
   },
   "watcher": {
+    "auto_start": true,
     "poll_interval_seconds": 3,
     "stability_wait_seconds": 1.0,
     "scan_existing_on_start": false
@@ -47,7 +49,9 @@
       "password_env_var": "ERP_PASSWORD",
       "browser_channel": "msedge",
       "headless": true,
-      "dry_run": true,
+      "dry_run": false,
+      "on_existing_bl": "fail",
+      "capture_save_screenshot": true,
       "timeout_ms": 20000,
       "session_idle_close_seconds": 120,
       "screenshots_dir": "Logs/rpa_screenshots",
@@ -68,9 +72,12 @@
         "result_row_template": "#MainContent_gvSearch tr:has-text('{invoice_number}')",
         "upload_trigger": "a:has-text('Select')",
         "loaded_invoice_input": "#MainContent_tbInvRegExportInvoiceNo",
+        "existing_bl_indicator": "",
+        "download_bl_button": "#MainContent_EditAttach5",
         "file_input": "#MainContent_FileUpload5",
         "submit_upload_button": "#MainContent_btnSaveInvReg",
-        "success_indicator": ".alert-success, [data-testid='upload-success']"
+        "save_error_indicator": "#linReturn, .alert-danger",
+        "success_indicator": ""
       }
     }
   },

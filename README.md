@@ -13,7 +13,8 @@ End-to-end automation following the EPIC Group RPA Governance Standard: watches 
 | `backend/erp_rpa.py` | Playwright Microsoft Edge RPA (`ERPPortalSession`) for OCSF login, cookieless `(S(...))` session navigation, Edit search, row selection, invoice verification, and `Original BL*` upload + CLI. |
 | `backend/store.py` | SQLite persistence (`Logs/pipeline_state.db` in WAL mode) for jobs, step timelines, retries, durations, and extraction logs + thread-safe SSE `EventBus`. |
 | `ocr.py` & `pipeline.py` | Shared Azure OpenAI parser, filename sanitization, and standalone batch CLIs. |
-| `run_api.py` | Starts the FastAPI backend server (`http://127.0.0.1:8000`). |
+| `run_api.py` | Starts the FastAPI backend server (`http://127.0.0.1:8000`) and auto-starts the continuous folder watcher (`watcher.auto_start: true`). |
+| `scripts/` | Windows background runner & auto-startup scripts (`start_background.ps1`, `stop_background.ps1`, `status_background.ps1`, `install_startup.ps1`). |
 | `Logs/` | Rotating `backend_pipeline.log`, `pipeline_state.db`, and `rpa_screenshots/` (gitignored). |
 | `Reports/` | `pipeline_report.csv`, daily `failure_report_YYYYMMDD.csv`, `bl_results.*`, and auto-updated `Monthly_Performance_Report.csv`. |
 | `Documentation/` | `BL_OCR_Automation_Governance.docx`, `Process_Flow.md`, `Data_and_Field_Mapping.md`, `Screenshots.md`, and `Azure_BL_OCR_Pipeline.postman_collection.json`. |
@@ -29,7 +30,20 @@ Copy-Item .env.example .env
 
 ## Running the Project
 
-### 1. FastAPI Backend (Frontend Visual Showcase & Postman)
+### 1. Background Service & Windows Startup (Continuous Folder Watching)
+```powershell
+# Register auto-start on Windows login (Scheduled Task, with Startup-folder fallback; no admin needed)
+.\scripts\install_startup.ps1
+# Remove from Windows startup:
+.\scripts\install_startup.ps1 -Uninstall
+
+# Start / check / stop the hidden background service anytime
+.\scripts\start_background.ps1
+.\scripts\status_background.ps1
+.\scripts\stop_background.ps1
+```
+
+### 2. FastAPI Backend Foreground (Dev & Swagger UI)
 ```powershell
 .\.venv\Scripts\python.exe run_api.py
 # Swagger UI: http://127.0.0.1:8000/docs

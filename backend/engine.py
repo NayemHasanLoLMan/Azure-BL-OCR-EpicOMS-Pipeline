@@ -10,11 +10,12 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+from openai import AuthenticationError, NotFoundError, PermissionDeniedError
 import requests
 
 from backend.erp_rpa import ERPPortalSession, LoginRejectedError
 from backend.store import EventBus, PipelineStore, utc_now
-from ocr import create_client, load_config, load_dotenv, parse_document, resolve_project_path
+from ocr import InvalidDocumentError, create_client, load_config, load_dotenv, parse_document, resolve_project_path
 from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename, unique_dest_path
 
 PIPELINE_REPORT_FIELDS = [
@@ -23,6 +24,7 @@ PIPELINE_REPORT_FIELDS = [
     "status",
     "current_step",
     "error_type",
+    "error_code",
     "retry_count",
     "invoice_numbers",
     "renamed_file",
@@ -104,6 +106,7 @@ class PipelineEngine:
 
         self._seen_on_start: set[str] = set()
         self._pending_files: dict[Path, tuple[int, int, float]] = {}
+        self._watch_dir_missing = False
 
         self._watcher_thread: threading.Thread | None = None
         self._ocr_threads: list[threading.Thread] = []
@@ -399,6 +402,13 @@ class PipelineEngine:
                     except OSError:
                         continue
 
+                # Skip files currently locked by another process (e.g. Adobe Reader / OneDrive sync) until next poll
+                try:
+                    with pdf.open("rb") as probe:
+                        probe.read(1)
+                except PermissionError:
+                    continue
+
                 job = self._enqueue_pdf(pdf, fp, trigger="folder_watcher" if not include_existing else "manual_scan")
                 detected.append(job)
             return detected
@@ -463,6 +473,26 @@ class PipelineEngine:
                 self._stop_event.wait(0.5)
                 continue
             try:
+                if not self.watch_dir.is_dir():
+                    if not self._watch_dir_missing:
+                        self._watch_dir_missing = True
+                        self._emit(
+                            "pipeline_error",
+                            "WATCH_FOLDER_UNAVAILABLE",
+                            f"Watch folder unavailable (shared drive/OneDrive offline?): {self.watch_dir}",
+                            level="ERROR",
+                            details={"error_code": "WATCH_FOLDER_UNAVAILABLE", "watch_dir": str(self.watch_dir)},
+                        )
+                    self._stop_event.wait(self.poll_interval)
+                    continue
+                if self._watch_dir_missing:
+                    self._watch_dir_missing = False
+                    self._emit(
+                        "pipeline_state",
+                        "WATCH_FOLDER_RECOVERED",
+                        f"Watch folder reconnected: {self.watch_dir}",
+                        details={"watch_dir": str(self.watch_dir)},
+                    )
                 self.scan_folder(include_existing=False, non_blocking_stability=True)
             except Exception as exc:
                 self._emit("pipeline_error", "WATCHER_ERROR", f"Folder scan error: {exc}", level="ERROR")
@@ -551,11 +581,13 @@ class PipelineEngine:
                 step="OCR_STARTED",
                 step_status="started",
                 message=f"Starting Azure OpenAI OCR for '{job['source_file']}'",
-                job_updates={"status": "RUNNING", "error_type": "", "error_message": ""},
+                job_updates={"status": "RUNNING", "error_type": "", "error_code": "", "error_message": ""},
             )
 
             invoices: list[str] | None = None
             last_exc: Exception | None = None
+            ocr_err_type = "Technical"
+            ocr_err_code = "AZURE_TRANSIENT_ERROR"
             ocr_t0 = time.monotonic()
 
             for attempt in range(1, self.ocr_max_attempts + 1):
@@ -580,8 +612,22 @@ class PipelineEngine:
                     invoices = extracted.invoice_numbers
                     last_exc = None
                     break
+                except InvalidDocumentError as exc:
+                    last_exc = exc
+                    ocr_err_type = "Data"
+                    ocr_err_code = exc.error_code
+                    break
+                except (AuthenticationError, PermissionDeniedError, NotFoundError) as exc:
+                    last_exc = exc
+                    ocr_err_type = "Technical"
+                    ocr_err_code = "AZURE_AUTH_FAILED"
+                    if self.pause_on_auth_failure and self.state == "RUNNING":
+                        self.pause(f"Auto-paused pipeline: Azure OpenAI auth/deployment error ({type(exc).__name__}).")
+                    break
                 except Exception as exc:
                     last_exc = exc
+                    ocr_err_type = "Technical"
+                    ocr_err_code = "AZURE_TRANSIENT_ERROR"
                     if attempt < self.ocr_max_attempts:
                         self.store.increment_retry(job_id)
                         wait_s = self.backoff_base_seconds * (2 ** (attempt - 1))
@@ -591,7 +637,7 @@ class PipelineEngine:
                             f"OCR attempt {attempt} failed ({exc}); backing off {wait_s:.1f}s before retry",
                             level="WARNING",
                             job=self.store.get_job(job_id),
-                            details={"attempt": attempt, "backoff_seconds": wait_s},
+                            details={"attempt": attempt, "backoff_seconds": wait_s, "error_code": ocr_err_code},
                         )
                         if not self._sleep_interruptible(wait_s):
                             return False
@@ -602,13 +648,13 @@ class PipelineEngine:
                     job_id,
                     step="EXTRACTION_LOGGED",
                     step_status="failed",
-                    message=f"OCR failed after {self.ocr_max_attempts} attempt(s): {last_exc}",
-                    level="ERROR",
+                    message=f"OCR failed ({ocr_err_code}): {last_exc}",
+                    level="WARNING" if ocr_err_type == "Data" else "ERROR",
                     job_updates={"ocr_duration_ms": ocr_ms},
-                    metadata={"error_type": "Technical", "attempts": self.ocr_max_attempts},
+                    metadata={"error_type": ocr_err_type, "error_code": ocr_err_code},
                     duration_ms=ocr_ms,
                 )
-                self._route_to_fail(job_id, source_path, error_type="Technical", reason=str(last_exc))
+                self._route_to_fail(job_id, source_path, error_type=ocr_err_type, error_code=ocr_err_code, reason=str(last_exc))
                 return False
 
             invoices = invoices or []
@@ -625,7 +671,9 @@ class PipelineEngine:
             new_name = build_bl_filename(invoices, prefix=self.filename_prefix, suffix=".pdf")
             if not new_name:
                 # Data exception: no invoice printed -> human in loop, do not blindly retry
-                self._route_to_fail(job_id, source_path, error_type="Data", reason="No invoice number found")
+                self._route_to_fail(
+                    job_id, source_path, error_type="Data", error_code="OCR_NO_INVOICE", reason="No invoice number found"
+                )
                 return False
 
             self._record_step(
@@ -653,7 +701,7 @@ class PipelineEngine:
                 return p
         raise FileNotFoundError(f"PDF no longer found on disk for job {job['job_id']}: {job['source_path']}")
 
-    def _route_to_fail(self, job_id: str, source_path: Path, error_type: str, reason: str) -> None:
+    def _route_to_fail(self, job_id: str, source_path: Path, error_type: str, reason: str, error_code: str = "") -> None:
         with self._fs_lock:
             dest = unique_dest_path(self.fail_dir, source_path.name)
             if source_path.resolve() != dest.resolve():
@@ -664,16 +712,17 @@ class PipelineEngine:
             job_id,
             step="VALIDATION_FAILED",
             step_status="failed",
-            message=f"Routed to fail/ ({error_type}): {reason}",
+            message=f"Routed to fail/ ({error_type}/{error_code}): {reason}",
             level="WARNING" if error_type == "Data" else "ERROR",
             job_updates={
                 "status": "FAIL",
                 "output_path": str(dest),
                 "epicoms_status": "SKIPPED",
                 "error_type": error_type,
+                "error_code": error_code,
                 "error_message": reason,
             },
-            metadata={"error_type": error_type, "fail_path": str(dest), "reason": reason},
+            metadata={"error_type": error_type, "error_code": error_code, "fail_path": str(dest), "reason": reason},
         )
         self._sync_reports(write_failure_report=True)
 
@@ -755,6 +804,7 @@ class PipelineEngine:
         job_id: str,
         respect_pause: bool,
         shared_session: ERPPortalSession | None,
+        on_existing_bl: str | None = None,
     ) -> None:
         if not self._wait_if_paused(job_id, respect_pause):
             return
@@ -771,7 +821,7 @@ class PipelineEngine:
             step="EPICOM_INJECTION_STARTED",
             step_status="running",
             message=f"Injecting '{file_path.name}' into EpicOMS (mode={mode})",
-            job_updates={"status": "RUNNING", "epicoms_status": "INJECTING"},
+            job_updates={"status": "RUNNING", "epicoms_status": "INJECTING", "error_type": "", "error_code": "", "error_message": ""},
             metadata={"mode": mode, "file": file_path.name, "invoice_numbers": job["invoice_numbers"]},
         )
 
@@ -779,6 +829,7 @@ class PipelineEngine:
         last_exc: Exception | None = None
         last_shot: str | None = None
         ref: str | None = None
+        result_status = "uploaded"
 
         for attempt in range(1, max_attempts + 1):
             if not self._wait_if_paused(job_id, respect_pause):
@@ -793,7 +844,9 @@ class PipelineEngine:
                     metadata={"mode": mode, "attempt": attempt, "max_attempts": max_attempts},
                 )
             try:
-                ref, last_shot = self._execute_epicoms_once(job_id, job, file_path, mode, shared_session)
+                ref, last_shot, result_status = self._execute_epicoms_once(
+                    job_id, job, file_path, mode, shared_session, on_existing_bl=on_existing_bl
+                )
                 last_exc = None
                 break
             except Exception as exc:
@@ -823,13 +876,41 @@ class PipelineEngine:
                     f"EpicOMS {mode.upper()} attempt {attempt} failed ({exc}); backing off {wait_s:.1f}s",
                     level="WARNING",
                     job=self.store.get_job(job_id),
-                    details={"attempt": attempt, "backoff_seconds": wait_s, "screenshot_path": last_shot},
+                    details={
+                        "attempt": attempt,
+                        "backoff_seconds": wait_s,
+                        "error_code": getattr(exc, "error_code", "ERP_RPA_ERROR"),
+                        "screenshot_path": last_shot,
+                    },
                 )
                 if not self._sleep_interruptible(wait_s):
                     return
 
         rpa_ms = int((time.monotonic() - t0) * 1000)
         if last_exc is None and ref is not None:
+            if result_status == "skipped_already_uploaded":
+                self._record_step(
+                    job_id,
+                    step="EPICOM_SKIPPED",
+                    step_status="completed",
+                    message=f"Skipped '{file_path.name}': Original BL already uploaded on ERP ({ref})",
+                    level="WARNING",
+                    job_updates={
+                        "status": "SKIPPED",
+                        "epicoms_status": "SKIPPED",
+                        "epicoms_reference": ref,
+                        "rpa_duration_ms": rpa_ms,
+                        "screenshot_path": last_shot,
+                        "error_type": "Data",
+                        "error_code": "ERP_BL_ALREADY_UPLOADED",
+                        "error_message": "Original BL already uploaded on ERP; skipped per policy.",
+                    },
+                    metadata={"mode": mode, "epicoms_reference": ref, "screenshot_path": last_shot},
+                    duration_ms=rpa_ms,
+                )
+                self._sync_reports(write_failure_report=False)
+                return
+
             self._record_step(
                 job_id,
                 step="EPICOM_INJECTED",
@@ -842,6 +923,7 @@ class PipelineEngine:
                     "rpa_duration_ms": rpa_ms,
                     "screenshot_path": last_shot,
                     "error_type": "",
+                    "error_code": "",
                     "error_message": "",
                 },
                 metadata={"mode": mode, "epicoms_reference": ref, "screenshot_path": last_shot},
@@ -851,21 +933,23 @@ class PipelineEngine:
             return
 
         err_type = getattr(last_exc, "error_type", "Technical")
+        err_code = getattr(last_exc, "error_code", "ERP_RPA_ERROR")
         self._record_step(
             job_id,
             step="EPICOM_FAILED",
             step_status="failed",
-            message=f"EpicOMS injection failed ({err_type}): {last_exc}",
+            message=f"EpicOMS injection failed ({err_type}/{err_code}): {last_exc}",
             level="WARNING" if err_type == "Data" else "ERROR",
             job_updates={
                 "status": "FAIL",
                 "epicoms_status": "FAILED",
                 "error_type": err_type,
+                "error_code": err_code,
                 "error_message": str(last_exc),
                 "rpa_duration_ms": rpa_ms,
                 "screenshot_path": last_shot,
             },
-            metadata={"mode": mode, "error_type": err_type, "screenshot_path": last_shot},
+            metadata={"mode": mode, "error_type": err_type, "error_code": err_code, "screenshot_path": last_shot},
             duration_ms=rpa_ms,
         )
         self._sync_reports(write_failure_report=True)
@@ -877,7 +961,8 @@ class PipelineEngine:
         file_path: Path,
         mode: str,
         shared_session: ERPPortalSession | None,
-    ) -> tuple[str, str | None]:
+        on_existing_bl: str | None = None,
+    ) -> tuple[str, str | None, str]:
         first_inv = job["invoice_numbers"][0] if job["invoice_numbers"] else ""
 
         if mode == "rpa":
@@ -898,9 +983,10 @@ class PipelineEngine:
                     res = session.upload_bl(
                         pdf_path=file_path,
                         invoice_number=first_inv,
+                        on_existing_bl=on_existing_bl,
                         on_step=on_rpa_step,
                     )
-                    return str(res["reference_id"]), res.get("screenshot_path")
+                    return str(res["reference_id"]), res.get("screenshot_path"), str(res.get("status", "uploaded"))
                 finally:
                     if owns_session:
                         session.close()
@@ -928,10 +1014,10 @@ class PipelineEngine:
                 )
             resp.raise_for_status()
             body = resp.json() if "application/json" in resp.headers.get("content-type", "") else {}
-            return str(body.get("reference_id") or body.get("id") or f"HTTP-{resp.status_code}"), None
+            return str(body.get("reference_id") or body.get("id") or f"HTTP-{resp.status_code}"), None, "uploaded"
 
         # shortcut: mock EpicOMS injector when epicoms.mode=='mock'; switch to mode='rpa' or 'http' for live ERP/EpicOMS
-        return f"MOCK-EPICOM-{first_inv or 'UNKNOWN'}-{job_id[:6]}", None
+        return f"MOCK-EPICOM-{first_inv or 'UNKNOWN'}-{job_id[:6]}", None, "uploaded"
 
     # ---------- Manual Intervention ----------
 
@@ -942,12 +1028,15 @@ class PipelineEngine:
         invoice_numbers: list[str] | None = None,
         note: str = "",
         proceed_to_epicoms: bool = True,
+        force_overwrite: bool = False,
     ) -> dict[str, Any]:
         job = self.store.get_job(job_id)
         if not job:
             raise KeyError(f"Job not found: {job_id}")
 
         action_norm = action.strip().lower()
+        existing_policy = "overwrite" if force_overwrite else None
+
         if action_norm == "override_invoice":
             if not invoice_numbers or not build_bl_filename(invoice_numbers, prefix=self.filename_prefix):
                 raise ValueError("override_invoice requires at least one valid invoice number.")
@@ -961,13 +1050,16 @@ class PipelineEngine:
                     "invoice_numbers": invoice_numbers,
                     "manual_override": 1,
                     "error_type": "",
+                    "error_code": "",
                     "error_message": "",
                 },
-                metadata={"action": action_norm, "invoice_numbers": invoice_numbers, "note": note},
+                metadata={"action": action_norm, "invoice_numbers": invoice_numbers, "force_overwrite": force_overwrite, "note": note},
             )
             if self._rename_to_success(job_id):
                 if proceed_to_epicoms:
-                    self._inject_to_epicoms_with_retry(job_id, respect_pause=False, shared_session=None)
+                    self._inject_to_epicoms_with_retry(
+                        job_id, respect_pause=False, shared_session=None, on_existing_bl=existing_policy
+                    )
                 else:
                     self.store.update_job(job_id, status="SUCCESS", epicoms_status="SKIPPED")
                     self._sync_reports(write_failure_report=False)
@@ -979,7 +1071,7 @@ class PipelineEngine:
                 step="MANUAL_INTERVENTION",
                 step_status="manual",
                 message=f"Manual retry OCR requested. {note}".strip(),
-                job_updates={"status": "QUEUED", "error_type": "", "error_message": ""},
+                job_updates={"status": "QUEUED", "error_type": "", "error_code": "", "error_message": ""},
                 metadata={"action": action_norm, "note": note},
             )
             self._enqueue_ocr(job_id, start_from="OCR")
@@ -992,11 +1084,13 @@ class PipelineEngine:
                 job_id,
                 step="MANUAL_INTERVENTION",
                 step_status="manual",
-                message=f"Manual retry EpicOMS injection requested. {note}".strip(),
-                job_updates={"status": "RUNNING", "error_type": "", "error_message": ""},
-                metadata={"action": action_norm, "note": note},
+                message=f"Manual retry EpicOMS injection requested (force_overwrite={force_overwrite}). {note}".strip(),
+                job_updates={"status": "RUNNING", "error_type": "", "error_code": "", "error_message": ""},
+                metadata={"action": action_norm, "force_overwrite": force_overwrite, "note": note},
             )
-            self._inject_to_epicoms_with_retry(job_id, respect_pause=False, shared_session=None)
+            self._inject_to_epicoms_with_retry(
+                job_id, respect_pause=False, shared_session=None, on_existing_bl=existing_policy
+            )
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm in {"skip", "mark_failed"}:
@@ -1039,6 +1133,7 @@ class PipelineEngine:
                 "status": j["status"],
                 "current_step": j["current_step"],
                 "error_type": j["error_type"],
+                "error_code": j["error_code"],
                 "retry_count": j["retry_count"],
                 "invoice_numbers": "; ".join(j["invoice_numbers"]),
                 "renamed_file": j["renamed_file"] or "",

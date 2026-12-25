@@ -14,6 +14,8 @@ __pycache__/
 
 # Runtime logs, local SQLite DB, and generated shipment outputs/reports
 Logs/*.log
+Logs/*.log.*
+Logs/*.pid
 Logs/*.db
 Logs/*.db-wal
 Logs/*.db-shm

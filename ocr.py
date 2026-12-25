@@ -102,27 +102,49 @@ def setup_run_logger(name: str, logs_dir: Path) -> tuple[logging.Logger, Path]:
     return logger, log_path
 
 
-def build_file_input(path: Path) -> dict:
+DEFAULT_MAX_PDF_MB = 20
+
+
+class InvalidDocumentError(ValueError):
+    """Corrupt, empty, oversized, or unsupported input file (Data error — do not retry)."""
+
+    error_type = "Data"
+    error_code = "PDF_INVALID"
+    retryable = False
+
+
+def build_file_input(path: Path, max_pdf_mb: float = DEFAULT_MAX_PDF_MB) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f"File not found: {path}")
 
     ext = path.suffix.lower()
-    # shortcut: inline base64 is simplest for typical docs; use client.files.create() for large PDFs (>20 MB)
-    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    raw_bytes = path.read_bytes()
+    if not raw_bytes:
+        raise InvalidDocumentError(f"File is empty (0 bytes): {path.name}")
 
     if ext == ".pdf":
+        max_bytes = int(max_pdf_mb * 1024 * 1024)
+        if len(raw_bytes) > max_bytes:
+            raise InvalidDocumentError(
+                f"PDF exceeds {max_pdf_mb:.0f} MB inline limit ({len(raw_bytes) / (1024 * 1024):.1f} MB): {path.name}"
+            )
+        if not raw_bytes.lstrip().startswith(b"%PDF-"):
+            raise InvalidDocumentError(f"Invalid or corrupt PDF header (missing %PDF-): {path.name}")
+        # shortcut: inline base64 is simplest for typical docs; use client.files.create() for large PDFs (>20 MB)
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
         return {
             "type": "input_file",
             "filename": path.name,
             "file_data": f"data:application/pdf;base64,{encoded}",
         }
     if ext in IMAGE_EXTS:
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
         mime = mimetypes.guess_type(path.name)[0] or "image/png"
         return {
             "type": "input_image",
             "image_url": f"data:{mime};base64,{encoded}",
         }
-    raise ValueError(f"Unsupported file type '{ext}'. Use PDF or an image ({', '.join(sorted(IMAGE_EXTS))}).")
+    raise InvalidDocumentError(f"Unsupported file type '{ext}'. Use PDF or an image ({', '.join(sorted(IMAGE_EXTS))}).")
 
 
 def create_client(config: dict | None = None) -> tuple[OpenAI, str]:
