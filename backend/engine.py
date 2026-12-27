@@ -1,8 +1,8 @@
 import csv
+import io
 import logging
 import os
 import queue
-import shutil
 import threading
 import time
 from datetime import datetime
@@ -14,9 +14,27 @@ from openai import AuthenticationError, NotFoundError, PermissionDeniedError
 import requests
 
 from backend.erp_rpa import ERPPortalSession, LoginRejectedError
+from backend.sharepoint import (
+    SharePointAuthError,
+    SharePointClient,
+    SharePointError,
+    SharePointNotFoundError,
+    SharePointPermissionError,
+    create_sharepoint_client,
+    join_rel_path,
+    normalize_rel_path,
+)
 from backend.store import EventBus, PipelineStore, utc_now
-from ocr import InvalidDocumentError, create_client, load_config, load_dotenv, parse_document, resolve_data_path, resolve_project_path
-from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename, unique_dest_path
+from ocr import (
+    DEFAULT_MAX_PDF_MB,
+    InvalidDocumentError,
+    create_client,
+    load_config,
+    load_dotenv,
+    parse_document_bytes,
+    resolve_project_path,
+)
+from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename
 
 PIPELINE_REPORT_FIELDS = [
     "job_id",
@@ -43,9 +61,13 @@ MONTHLY_FIELDS = ["Month", "Total runs", "Successful", "Failed", "Hours saved", 
 
 
 class PipelineEngine:
-    """Dual-queue RPA/OCR engine: parallel Azure OCR + dedicated persistent-session ERP upload loop."""
+    """Dual-queue RPA/OCR engine: SharePoint Graph API storage + parallel Azure OCR + persistent ERP RPA."""
 
-    def __init__(self, config: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        sharepoint: SharePointClient | None = None,
+    ) -> None:
         self.config = config or load_config()
         paths = self.config.get("paths", {})
         pipe = self.config.get("pipeline", {})
@@ -54,19 +76,27 @@ class PipelineEngine:
         log_cfg = self.config.get("logging", {})
         api_cfg = self.config.get("api", {})
 
-        self.watch_dir = resolve_data_path(paths.get("input_dir", "Input"))
-        self.archive_dir = resolve_data_path(paths.get("archive_dir", "Archive"))
-        self.success_dir = resolve_data_path(paths.get("success_dir", "Success"))
-        self.fail_dir = resolve_data_path(paths.get("fail_dir", "Fail"))
-        self.logs_dir = resolve_data_path(paths.get("logs_dir", "Logs"))
-        self.reports_dir = resolve_data_path(paths.get("reports_dir", "Output"))
-        self.monthly_report_dir = resolve_data_path(paths.get("monthly_report_dir", "MonthlyReport"))
-        # Always keep SQLite state DB local so OneDrive/SharePoint file sync never corrupts WAL locks
+        # SharePoint document library folders (relative to SHAREPOINT_BASE_FOLDER)
+        self.watch_folder = normalize_rel_path(paths.get("input_dir", "Input"))
+        self.archive_folder = normalize_rel_path(paths.get("archive_dir", "Archive"))
+        self.success_folder = normalize_rel_path(paths.get("success_dir", "Success"))
+        self.fail_folder = normalize_rel_path(paths.get("fail_dir", "Fail"))
+        self.logs_folder = normalize_rel_path(paths.get("logs_dir", "Logs"))
+        self.reports_folder = normalize_rel_path(paths.get("reports_dir", "Output"))
+        self.monthly_report_folder = normalize_rel_path(paths.get("monthly_report_dir", "MonthlyReport"))
+
+        # Local-only operational dirs: SQLite WAL DB, rotating service log, and ephemeral Playwright upload staging
+        self.local_logs_dir = resolve_project_path(paths.get("logs_dir", "Logs"))
         self.db_path = resolve_project_path(api_cfg.get("db_path", "Logs/pipeline_state.db"))
+        self.work_dir = self.local_logs_dir / ".sp_work"
+        self.reports_fallback_dir = self.local_logs_dir / "reports_fallback"
+
+        self.sp = sharepoint or create_sharepoint_client(self.config)
 
         self.filename_prefix = str(pipe.get("filename_prefix", "BL-"))
         self.move_files = bool(pipe.get("move_files", False))
         self.workers = max(1, int(pipe.get("workers", 4)))
+        self.max_pdf_mb = float(pipe.get("max_pdf_mb", DEFAULT_MAX_PDF_MB))
 
         self.ocr_max_attempts = max(1, int(retry.get("ocr_max_attempts", 2)))
         self.rpa_max_attempts = max(1, int(retry.get("rpa_max_attempts", 3)))
@@ -85,12 +115,8 @@ class PipelineEngine:
             self.epicoms_cfg.get("rpa", {}).get("session_idle_close_seconds", 120)
         )
 
-        self.archive_dir.mkdir(parents=True, exist_ok=True)
-        self.success_dir.mkdir(parents=True, exist_ok=True)
-        self.fail_dir.mkdir(parents=True, exist_ok=True)
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
-        self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self.monthly_report_dir.mkdir(parents=True, exist_ok=True)
+        self.local_logs_dir.mkdir(parents=True, exist_ok=True)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
 
         self.store = PipelineStore(self.db_path)
         self.events = EventBus()
@@ -110,7 +136,7 @@ class PipelineEngine:
         self._in_queue: set[str] = set()
 
         self._seen_on_start: set[str] = set()
-        self._pending_files: dict[Path, tuple[int, int, float]] = {}
+        self._pending_files: dict[str, tuple[int, str, float]] = {}
         self._watch_dir_missing = False
 
         self._watcher_thread: threading.Thread | None = None
@@ -120,9 +146,10 @@ class PipelineEngine:
 
         self._client = None
         self._deployment: str | None = None
+        self._closed = False
 
     def _build_file_logger(self) -> logging.Logger:
-        log_file = self.logs_dir / "backend_pipeline.log"
+        log_file = self.local_logs_dir / "backend_pipeline.log"
         logger = logging.getLogger(f"backend_pipeline_{id(self)}")
         logger.setLevel(logging.INFO)
         logger.propagate = False
@@ -216,9 +243,20 @@ class PipelineEngine:
         return job  # type: ignore[return-value]
 
     @staticmethod
-    def _fingerprint(path: Path) -> str:
-        stat = path.stat()
-        return f"{path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+    def _fingerprint(item: dict[str, Any]) -> str:
+        version_tag = item.get("eTag") or item.get("lastModifiedDateTime") or ""
+        return f"sp://{item['id']}|{item['size']}|{version_tag}"
+
+    def check_sharepoint_health(self) -> dict[str, Any]:
+        try:
+            return self.sp.health_check(self.watch_folder)
+        except Exception as exc:
+            return {
+                "connected": False,
+                "site_url": self.sp.site_url,
+                "folder": self.sp.full_path(self.watch_folder),
+                "error": str(exc),
+            }
 
     def _sleep_interruptible(self, seconds: float) -> bool:
         """Sleep up to `seconds`, returning False early if pipeline stop was requested."""
@@ -231,29 +269,25 @@ class PipelineEngine:
     def start(self, input_dir: str | None = None, scan_existing: bool | None = None) -> dict[str, Any]:
         with self._state_lock:
             if input_dir:
-                target = resolve_project_path(input_dir)
-                if not target.is_dir():
-                    raise FileNotFoundError(f"Watch folder not found: {target}")
-                self.watch_dir = target
+                target = normalize_rel_path(input_dir)
+                if not self.sp.folder_exists(target):
+                    raise FileNotFoundError(f"SharePoint watch folder not found: {self.sp.display_path(target)}")
+                self.watch_folder = target
 
             if self._state == "RUNNING":
                 return self.get_status()
             if self._state == "PAUSED":
                 return self.resume()
 
-            if not self.watch_dir.is_dir():
-                raise FileNotFoundError(f"Watch folder not found: {self.watch_dir}")
+            if not self.sp.folder_exists(self.watch_folder):
+                raise FileNotFoundError(f"SharePoint watch folder not found: {self.sp.display_path(self.watch_folder)}")
 
             should_scan = self.default_scan_existing if scan_existing is None else scan_existing
             self._seen_on_start.clear()
             self._pending_files.clear()
             if not should_scan:
-                for pdf in self.watch_dir.iterdir():
-                    if pdf.is_file() and pdf.suffix.lower() == ".pdf":
-                        try:
-                            self._seen_on_start.add(self._fingerprint(pdf))
-                        except OSError:
-                            pass
+                for item in self.sp.list_files(self.watch_folder, exts={".pdf"}):
+                    self._seen_on_start.add(self._fingerprint(item))
 
             self._stop_event.clear()
             self._pause_event.set()
@@ -269,15 +303,16 @@ class PipelineEngine:
             self._rpa_thread = threading.Thread(target=self._rpa_worker_loop, name="erp-rpa-worker", daemon=True)
             self._rpa_thread.start()
 
-            self._watcher_thread = threading.Thread(target=self._watcher_loop, name="folder-watcher", daemon=True)
+            self._watcher_thread = threading.Thread(target=self._watcher_loop, name="sharepoint-watcher", daemon=True)
             self._watcher_thread.start()
 
         recovered = self._recover_unfinished_jobs()
+        watch_display = self.sp.display_path(self.watch_folder)
         self._emit(
             "pipeline_state",
             "PIPELINE_STARTED",
-            f"Pipeline started watching {self.watch_dir} (scan_existing={should_scan}, workers={self.workers}, recovered={recovered})",
-            details={"watch_dir": str(self.watch_dir), "scan_existing": should_scan, "recovered": recovered},
+            f"Pipeline started watching {watch_display} (scan_existing={should_scan}, workers={self.workers}, recovered={recovered})",
+            details={"watch_dir": watch_display, "scan_existing": should_scan, "recovered": recovered},
         )
         return self.get_status()
 
@@ -285,7 +320,8 @@ class PipelineEngine:
         recovered = 0
         for job in self.store.list_incomplete_jobs():
             job_id = job["job_id"]
-            if job.get("renamed_file") and job.get("output_path") and Path(job["output_path"]).is_file():
+            output_path = job.get("output_path")
+            if job.get("renamed_file") and output_path and self.sp.file_exists(output_path):
                 self._enqueue_rpa(job_id)
             else:
                 self._enqueue_ocr(job_id, "OCR")
@@ -339,7 +375,12 @@ class PipelineEngine:
         return self.get_status()
 
     def shutdown(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
         self.stop()
+        self.sp.close()
         self.store.close()
         for handler in list(self._logger.handlers):
             handler.close()
@@ -351,7 +392,7 @@ class PipelineEngine:
                 self._rpa_session.close()
                 self._rpa_session = None
 
-    # ---------- Folder Watching & Stability Check ----------
+    # ---------- SharePoint Folder Watching & Stability Check ----------
 
     def scan_folder(
         self,
@@ -359,85 +400,96 @@ class PipelineEngine:
         max_files: int | None = None,
         non_blocking_stability: bool = False,
     ) -> list[dict[str, Any]]:
-        if not self.watch_dir.is_dir():
-            raise FileNotFoundError(f"Watch folder not found: {self.watch_dir}")
+        try:
+            items = self.sp.list_files(self.watch_folder, exts={".pdf"})
+        except SharePointNotFoundError as exc:
+            raise FileNotFoundError(
+                f"SharePoint watch folder not found: {self.sp.display_path(self.watch_folder)}"
+            ) from exc
 
         with self._scan_lock:
-            pdfs = sorted(
-                (p for p in self.watch_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
-                key=lambda p: p.name.lower(),
-            )
             now = time.monotonic()
-            active_paths = set(pdfs)
-            for stale in list(self._pending_files):
-                if stale not in active_paths:
-                    self._pending_files.pop(stale, None)
+            active_ids = {it["id"] for it in items}
+            for stale_id in list(self._pending_files):
+                if stale_id not in active_ids:
+                    self._pending_files.pop(stale_id, None)
 
             detected: list[dict[str, Any]] = []
-            for pdf in pdfs:
+            for item in items:
                 if max_files is not None and len(detected) >= max_files:
                     break
-                try:
-                    stat = pdf.stat()
-                    if stat.st_size <= 0:
-                        continue
-                    fp = f"{pdf.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
-                except OSError:
+                size = int(item.get("size", 0))
+                if size <= 0:
                     continue
+                item_id = item["id"]
+                etag = item.get("eTag") or item.get("lastModifiedDateTime") or ""
+                fp = self._fingerprint(item)
 
                 if not include_existing and fp in self._seen_on_start:
                     continue
                 if self.store.has_fingerprint(fp):
-                    self._pending_files.pop(pdf, None)
+                    self._pending_files.pop(item_id, None)
                     continue
 
                 if non_blocking_stability and self.stability_wait > 0:
-                    prev = self._pending_files.get(pdf)
-                    if prev is None or prev[0] != stat.st_size or prev[1] != stat.st_mtime_ns:
-                        self._pending_files[pdf] = (stat.st_size, stat.st_mtime_ns, now)
+                    prev = self._pending_files.get(item_id)
+                    if prev is None or prev[0] != size or prev[1] != etag:
+                        self._pending_files[item_id] = (size, etag, now)
                         continue
                     if (now - prev[2]) < self.stability_wait:
                         continue
-                    self._pending_files.pop(pdf, None)
+                    self._pending_files.pop(item_id, None)
                 elif self.stability_wait > 0:
                     time.sleep(self.stability_wait)
                     try:
-                        if not pdf.exists() or pdf.stat().st_size != stat.st_size:
+                        refreshed = self.sp.get_item(item["path"])
+                        if refreshed["size"] != size or (refreshed.get("eTag") or "") != (item.get("eTag") or ""):
                             continue
-                    except OSError:
+                    except SharePointNotFoundError:
                         continue
 
-                # Skip files currently locked by another process (e.g. Adobe Reader / OneDrive sync) until next poll
-                try:
-                    with pdf.open("rb") as probe:
-                        probe.read(1)
-                except PermissionError:
-                    continue
-
-                job = self._enqueue_pdf(pdf, fp, trigger="folder_watcher" if not include_existing else "manual_scan")
+                job = self._enqueue_pdf(item, fp, trigger="sharepoint_watcher" if not include_existing else "manual_scan")
                 detected.append(job)
             return detected
 
-    def enqueue_single_file(self, file_path: Path, force: bool = False) -> dict[str, Any]:
-        if not file_path.is_file():
-            raise FileNotFoundError(f"PDF not found: {file_path}")
-        if file_path.suffix.lower() != ".pdf":
-            raise ValueError(f"Only PDF files are supported, got '{file_path.suffix}'")
+    def enqueue_single_file(self, remote_path: str, force: bool = False) -> dict[str, Any]:
+        rel = normalize_rel_path(remote_path)
+        if not rel:
+            raise ValueError("file_path cannot be empty.")
+        if "/" not in rel:
+            rel = join_rel_path(self.watch_folder, rel)
+        if Path(rel).suffix.lower() != ".pdf":
+            raise ValueError(f"Only PDF files are supported, got '{Path(rel).suffix}'")
+        try:
+            item = self.sp.get_item(rel)
+        except SharePointNotFoundError as exc:
+            raise FileNotFoundError(f"PDF not found in SharePoint: {self.sp.display_path(rel)}") from exc
+        if item["is_folder"]:
+            raise ValueError(f"SharePoint path is a folder, not a PDF: {rel}")
 
-        fp = self._fingerprint(file_path)
+        fp = self._fingerprint(item)
         if force:
             fp = f"{fp}|manual|{time.time_ns()}"
-        return self._enqueue_pdf(file_path, fp, trigger="api_trigger")
+        return self._enqueue_pdf(item, fp, trigger="api_trigger")
 
-    def _enqueue_pdf(self, pdf: Path, fingerprint: str, trigger: str) -> dict[str, Any]:
-        job = self.store.create_job(source_file=pdf.name, source_path=str(pdf.resolve()), fingerprint=fingerprint)
+    def upload_and_enqueue_pdf(self, safe_filename: str, content: bytes) -> dict[str, Any]:
+        with self._fs_lock:
+            dest_rel = self.sp.unique_remote_path(self.watch_folder, safe_filename)
+            item = self.sp.upload_bytes(dest_rel, content, content_type="application/pdf")
+        fp = f"{self._fingerprint(item)}|upload|{time.time_ns()}"
+        return self._enqueue_pdf(item, fp, trigger="api_upload")
+
+    def _enqueue_pdf(self, item: dict[str, Any], fingerprint: str, trigger: str) -> dict[str, Any]:
+        rel_path = item["path"]
+        display = self.sp.display_path(rel_path)
+        job = self.store.create_job(source_file=item["name"], source_path=rel_path, fingerprint=fingerprint)
         self._record_step(
             job["job_id"],
             step="FILE_DETECTED",
             step_status="completed",
-            message=f"Detected PDF '{pdf.name}' in {pdf.parent}",
+            message=f"Detected PDF '{item['name']}' in {display}",
             job_updates={"status": "QUEUED"},
-            metadata={"trigger": trigger, "source_path": str(pdf.resolve()), "size_bytes": pdf.stat().st_size},
+            metadata={"trigger": trigger, "source_path": display, "size_bytes": item["size"], "sharepoint_item_id": item["id"]},
         )
         self._enqueue_ocr(job["job_id"], start_from="OCR")
         return self.store.get_job(job["job_id"], include_steps=True)  # type: ignore[return-value]
@@ -478,29 +530,39 @@ class PipelineEngine:
                 self._stop_event.wait(0.5)
                 continue
             try:
-                if not self.watch_dir.is_dir():
-                    if not self._watch_dir_missing:
-                        self._watch_dir_missing = True
-                        self._emit(
-                            "pipeline_error",
-                            "WATCH_FOLDER_UNAVAILABLE",
-                            f"Watch folder unavailable (shared drive/OneDrive offline?): {self.watch_dir}",
-                            level="ERROR",
-                            details={"error_code": "WATCH_FOLDER_UNAVAILABLE", "watch_dir": str(self.watch_dir)},
-                        )
-                    self._stop_event.wait(self.poll_interval)
-                    continue
+                self.scan_folder(include_existing=False, non_blocking_stability=True)
                 if self._watch_dir_missing:
                     self._watch_dir_missing = False
+                    watch_display = self.sp.display_path(self.watch_folder)
                     self._emit(
                         "pipeline_state",
                         "WATCH_FOLDER_RECOVERED",
-                        f"Watch folder reconnected: {self.watch_dir}",
-                        details={"watch_dir": str(self.watch_dir)},
+                        f"SharePoint watch folder reconnected: {watch_display}",
+                        details={"watch_dir": watch_display},
                     )
-                self.scan_folder(include_existing=False, non_blocking_stability=True)
+            except SharePointAuthError as exc:
+                self._emit(
+                    "pipeline_error",
+                    "SHAREPOINT_AUTH_FAILED",
+                    f"SharePoint authentication failed: {exc}",
+                    level="ERROR",
+                    details={"error_code": exc.error_code},
+                )
+                if self.pause_on_auth_failure and self.state == "RUNNING":
+                    self.pause(f"Auto-paused pipeline: SharePoint authentication failed ({exc}).")
+            except (FileNotFoundError, SharePointError) as exc:
+                if not self._watch_dir_missing:
+                    self._watch_dir_missing = True
+                    watch_display = self.sp.display_path(self.watch_folder)
+                    self._emit(
+                        "pipeline_error",
+                        "WATCH_FOLDER_UNAVAILABLE",
+                        f"SharePoint watch folder unavailable ({watch_display}): {exc}",
+                        level="ERROR",
+                        details={"error_code": getattr(exc, "error_code", "WATCH_FOLDER_UNAVAILABLE"), "watch_dir": watch_display},
+                    )
             except Exception as exc:
-                self._emit("pipeline_error", "WATCHER_ERROR", f"Folder scan error: {exc}", level="ERROR")
+                self._emit("pipeline_error", "WATCHER_ERROR", f"SharePoint folder scan error: {exc}", level="ERROR")
             self._stop_event.wait(self.poll_interval)
 
     def _ocr_worker_loop(self) -> None:
@@ -555,7 +617,7 @@ class PipelineEngine:
     def _get_or_create_rpa_session(self) -> ERPPortalSession:
         with self._rpa_lock:
             if self._rpa_session is None:
-                self._rpa_session = ERPPortalSession(self.config)
+                self._rpa_session = ERPPortalSession(self.config, sharepoint=self.sp)
             return self._rpa_session
 
     def _wait_if_paused(self, job_id: str, respect_pause: bool) -> bool:
@@ -580,7 +642,7 @@ class PipelineEngine:
             if not self._wait_if_paused(job_id, respect_pause):
                 return False
 
-            source_path = self._resolve_existing_pdf(job)
+            source_rel_path = self._resolve_existing_pdf(job)
             self._record_step(
                 job_id,
                 step="OCR_STARTED",
@@ -594,6 +656,30 @@ class PipelineEngine:
             ocr_err_type = "Technical"
             ocr_err_code = "AZURE_TRANSIENT_ERROR"
             ocr_t0 = time.monotonic()
+
+            try:
+                pdf_bytes = self.sp.download_bytes(source_rel_path)
+            except Exception as exc:
+                ocr_ms = int((time.monotonic() - ocr_t0) * 1000)
+                err_code = getattr(exc, "error_code", "SHAREPOINT_DOWNLOAD_FAILED")
+                self._record_step(
+                    job_id,
+                    step="EXTRACTION_LOGGED",
+                    step_status="failed",
+                    message=f"SharePoint download failed ({err_code}): {exc}",
+                    level="ERROR",
+                    job_updates={
+                        "status": "FAIL",
+                        "error_type": "Technical",
+                        "error_code": err_code,
+                        "error_message": str(exc),
+                        "ocr_duration_ms": ocr_ms,
+                    },
+                    metadata={"error_type": "Technical", "error_code": err_code},
+                    duration_ms=ocr_ms,
+                )
+                self._sync_reports(write_failure_report=True)
+                return False
 
             for attempt in range(1, self.ocr_max_attempts + 1):
                 if not self._wait_if_paused(job_id, respect_pause):
@@ -613,7 +699,15 @@ class PipelineEngine:
                 )
                 try:
                     client, deployment = self._get_azure_client()
-                    extracted = parse_document(source_path, InvoiceExtraction, INVOICE_PROMPT, client, deployment)
+                    extracted = parse_document_bytes(
+                        job["source_file"],
+                        pdf_bytes,
+                        InvoiceExtraction,
+                        INVOICE_PROMPT,
+                        client,
+                        deployment,
+                        max_pdf_mb=self.max_pdf_mb,
+                    )
                     invoices = extracted.invoice_numbers
                     last_exc = None
                     break
@@ -659,7 +753,9 @@ class PipelineEngine:
                     metadata={"error_type": ocr_err_type, "error_code": ocr_err_code},
                     duration_ms=ocr_ms,
                 )
-                self._route_to_fail(job_id, source_path, error_type=ocr_err_type, error_code=ocr_err_code, reason=str(last_exc))
+                self._route_to_fail(
+                    job_id, source_rel_path, error_type=ocr_err_type, error_code=ocr_err_code, reason=str(last_exc)
+                )
                 return False
 
             invoices = invoices or []
@@ -677,7 +773,7 @@ class PipelineEngine:
             if not new_name:
                 # Data exception: no invoice printed -> human in loop, do not blindly retry
                 self._route_to_fail(
-                    job_id, source_path, error_type="Data", error_code="OCR_NO_INVOICE", reason="No invoice number found"
+                    job_id, source_rel_path, error_type="Data", error_code="OCR_NO_INVOICE", reason="No invoice number found"
                 )
                 return False
 
@@ -697,37 +793,76 @@ class PipelineEngine:
 
         return True
 
-    def _resolve_existing_pdf(self, job: dict[str, Any]) -> Path:
-        candidates = [Path(job["source_path"])]
-        if job.get("output_path"):
-            candidates.append(Path(job["output_path"]))
-        for p in candidates:
-            if p.is_file():
-                return p
-        raise FileNotFoundError(f"PDF no longer found on disk for job {job['job_id']}: {job['source_path']}")
+    @staticmethod
+    def _parent_folder(rel_path: str) -> str:
+        norm = normalize_rel_path(rel_path)
+        return "/".join(norm.split("/")[:-1])
 
-    def _route_to_fail(self, job_id: str, source_path: Path, error_type: str, reason: str, error_code: str = "") -> None:
-        with self._fs_lock:
-            dest = unique_dest_path(self.fail_dir, source_path.name)
-            if source_path.resolve() != dest.resolve():
-                transfer = shutil.move if self.move_files else shutil.copy2
-                transfer(str(source_path), str(dest))
+    def _resolve_existing_pdf(self, job: dict[str, Any]) -> str:
+        candidates = [job["source_path"]]
+        if job.get("output_path"):
+            candidates.append(job["output_path"])
+        for rel in candidates:
+            if not rel:
+                continue
+            norm = normalize_rel_path(str(rel))
+            if self.sp.file_exists(norm):
+                return norm
+        raise FileNotFoundError(
+            f"PDF no longer found in SharePoint for job {job['job_id']}: {self.sp.display_path(job['source_path'])}"
+        )
+
+    def _route_to_fail(
+        self,
+        job_id: str,
+        source_rel_path: str,
+        error_type: str,
+        reason: str,
+        error_code: str = "",
+    ) -> None:
+        dest_rel = source_rel_path
+        src_name = normalize_rel_path(source_rel_path).split("/")[-1]
+        already_in_fail = self._parent_folder(source_rel_path).lower() == self.fail_folder.lower()
+        write_warning = ""
+        if not already_in_fail:
+            try:
+                with self._fs_lock:
+                    dest_rel = self.sp.unique_remote_path(self.fail_folder, src_name)
+                    target_name = dest_rel.split("/")[-1]
+                    if self.move_files:
+                        moved = self.sp.move_item(source_rel_path, self.fail_folder, new_name=target_name)
+                        dest_rel = moved["path"]
+                    else:
+                        data = self.sp.download_bytes(source_rel_path)
+                        uploaded = self.sp.upload_bytes(dest_rel, data, content_type="application/pdf")
+                        dest_rel = uploaded["path"]
+            except SharePointPermissionError as exc:
+                dest_rel = source_rel_path
+                write_warning = f" (SharePoint write pending: {exc})"
+            except Exception as exc:
+                dest_rel = source_rel_path
+                write_warning = f" (Could not move to Fail/: {exc})"
 
         self._record_step(
             job_id,
             step="VALIDATION_FAILED",
             step_status="failed",
-            message=f"Routed to fail/ ({error_type}/{error_code}): {reason}",
+            message=f"Routed to Fail/ ({error_type}/{error_code}): {reason}{write_warning}",
             level="WARNING" if error_type == "Data" else "ERROR",
             job_updates={
                 "status": "FAIL",
-                "output_path": str(dest),
+                "output_path": dest_rel,
                 "epicoms_status": "SKIPPED",
                 "error_type": error_type,
                 "error_code": error_code,
-                "error_message": reason,
+                "error_message": f"{reason}{write_warning}",
             },
-            metadata={"error_type": error_type, "error_code": error_code, "fail_path": str(dest), "reason": reason},
+            metadata={
+                "error_type": error_type,
+                "error_code": error_code,
+                "fail_path": self.sp.display_path(dest_rel),
+                "reason": reason,
+            },
         )
         self._sync_reports(write_failure_report=True)
 
@@ -752,57 +887,79 @@ class PipelineEngine:
             job_id,
             step="RENAMING",
             step_status="running",
-            message=f"Renaming '{job['source_file']}' to '{new_name}'",
+            message=f"Renaming '{job['source_file']}' to '{new_name}' in SharePoint",
             job_updates={"status": "RUNNING"},
             metadata={"target_filename": new_name},
         )
         t0 = time.monotonic()
         try:
-            source_path = self._resolve_existing_pdf(job)
-            old_fail_copy = Path(job["output_path"]) if job.get("output_path") else None
-            archived_path: Path | None = None
+            source_rel = self._resolve_existing_pdf(job)
+            src_name = source_rel.split("/")[-1]
+            src_parent = self._parent_folder(source_rel).lower()
+            old_fail_rel = normalize_rel_path(job["output_path"]) if job.get("output_path") else None
+            archived_rel: str | None = None
+
+            raw_bytes = self.sp.download_bytes(source_rel)
             with self._fs_lock:
-                dest = unique_dest_path(self.success_dir, new_name)
-                shutil.copy2(str(source_path), str(dest))
+                dest_rel = self.sp.unique_remote_path(self.success_folder, new_name)
+                uploaded = self.sp.upload_bytes(dest_rel, raw_bytes, content_type="application/pdf")
+                dest_rel = uploaded["path"]
+                dest_name = uploaded["name"]
+
                 # Archive original PDF out of Input/ (or Fail/ on manual rescue) so originals are never lost
-                is_from_fail = source_path.parent.resolve() == self.fail_dir.resolve()
-                is_from_watch = source_path.parent.resolve() == self.watch_dir.resolve()
+                is_from_fail = src_parent == self.fail_folder.lower()
+                is_from_watch = src_parent == self.watch_folder.lower()
                 if (self.move_files and is_from_watch) or is_from_fail:
-                    archived_path = unique_dest_path(self.archive_dir, source_path.name)
-                    shutil.move(str(source_path), str(archived_path))
+                    arch_candidate = self.sp.unique_remote_path(self.archive_folder, src_name)
+                    moved = self.sp.move_item(source_rel, self.archive_folder, new_name=arch_candidate.split("/")[-1])
+                    archived_rel = moved["path"]
+
                 if (
-                    old_fail_copy
-                    and old_fail_copy.is_file()
-                    and old_fail_copy.parent.resolve() == self.fail_dir.resolve()
-                    and old_fail_copy.resolve() != dest.resolve()
+                    old_fail_rel
+                    and self._parent_folder(old_fail_rel).lower() == self.fail_folder.lower()
+                    and old_fail_rel.lower() != dest_rel.lower()
+                    and old_fail_rel.lower() != source_rel.lower()
                 ):
-                    old_fail_copy.unlink(missing_ok=True)
+                    self.sp.delete_item(old_fail_rel)
+
             duration_ms = int((time.monotonic() - t0) * 1000)
             self._record_step(
                 job_id,
                 step="RENAMED",
                 step_status="completed",
-                message=f"Renamed & saved to Success/{dest.name}" + (f" (archived original to Archive/{archived_path.name})" if archived_path else ""),
+                message=f"Renamed & saved to Success/{dest_name}"
+                + (f" (archived original to Archive/{archived_rel.split('/')[-1]})" if archived_rel else ""),
                 job_updates={
-                    "renamed_file": dest.name,
-                    "output_path": str(dest),
+                    "renamed_file": dest_name,
+                    "output_path": dest_rel,
                     "error_type": "",
                     "error_code": "",
                     "error_message": "",
                 },
-                metadata={"renamed_file": dest.name, "output_path": str(dest), "archived_path": str(archived_path) if archived_path else None},
+                metadata={
+                    "renamed_file": dest_name,
+                    "output_path": self.sp.display_path(dest_rel),
+                    "archived_path": self.sp.display_path(archived_rel) if archived_rel else None,
+                },
                 duration_ms=duration_ms,
             )
             return True
         except Exception as exc:
             duration_ms = int((time.monotonic() - t0) * 1000)
+            err_code = getattr(exc, "error_code", "SHAREPOINT_RENAME_FAILED")
             self._record_step(
                 job_id,
                 step="RENAMING",
                 step_status="failed",
-                message=f"Rename failed: {exc}",
+                message=f"Rename failed ({err_code}): {exc}",
                 level="ERROR",
-                job_updates={"status": "FAIL", "error_type": "Technical", "error_message": str(exc)},
+                job_updates={
+                    "status": "FAIL",
+                    "error_type": "Technical",
+                    "error_code": err_code,
+                    "error_message": str(exc),
+                },
+                metadata={"error_code": err_code},
                 duration_ms=duration_ms,
             )
             self._sync_reports(write_failure_report=True)
@@ -823,7 +980,8 @@ class PipelineEngine:
         if not job or not job.get("output_path"):
             return
 
-        file_path = Path(job["output_path"])
+        remote_rel_path = normalize_rel_path(str(job["output_path"]))
+        file_name = job.get("renamed_file") or remote_rel_path.split("/")[-1]
         mode = self._epicoms_mode()
         max_attempts = self.rpa_max_attempts if mode in {"rpa", "http"} else 1
 
@@ -831,9 +989,9 @@ class PipelineEngine:
             job_id,
             step="EPICOM_INJECTION_STARTED",
             step_status="running",
-            message=f"Injecting '{file_path.name}' into EpicOMS (mode={mode})",
+            message=f"Injecting '{file_name}' into EpicOMS (mode={mode})",
             job_updates={"status": "RUNNING", "epicoms_status": "INJECTING", "error_type": "", "error_code": "", "error_message": ""},
-            metadata={"mode": mode, "file": file_path.name, "invoice_numbers": job["invoice_numbers"]},
+            metadata={"mode": mode, "file": file_name, "invoice_numbers": job["invoice_numbers"]},
         )
 
         t0 = time.monotonic()
@@ -850,13 +1008,13 @@ class PipelineEngine:
                     job_id,
                     step="RPA_RETRYING",
                     step_status="running",
-                    message=f"Retrying EpicOMS {mode.upper()} injection for '{file_path.name}' (attempt {attempt}/{max_attempts})",
+                    message=f"Retrying EpicOMS {mode.upper()} injection for '{file_name}' (attempt {attempt}/{max_attempts})",
                     level="WARNING",
                     metadata={"mode": mode, "attempt": attempt, "max_attempts": max_attempts},
                 )
             try:
                 ref, last_shot, result_status = self._execute_epicoms_once(
-                    job_id, job, file_path, mode, shared_session, on_existing_bl=on_existing_bl
+                    job_id, job, remote_rel_path, file_name, mode, shared_session, on_existing_bl=on_existing_bl
                 )
                 last_exc = None
                 break
@@ -904,7 +1062,7 @@ class PipelineEngine:
                     job_id,
                     step="EPICOM_SKIPPED",
                     step_status="completed",
-                    message=f"Skipped '{file_path.name}': Original BL already uploaded on ERP ({ref})",
+                    message=f"Skipped '{file_name}': Original BL already uploaded on ERP ({ref})",
                     level="WARNING",
                     job_updates={
                         "status": "SKIPPED",
@@ -926,7 +1084,7 @@ class PipelineEngine:
                 job_id,
                 step="EPICOM_INJECTED",
                 step_status="completed",
-                message=f"Injected '{file_path.name}' into EpicOMS (ref={ref}, mode={mode})",
+                message=f"Injected '{file_name}' into EpicOMS (ref={ref}, mode={mode})",
                 job_updates={
                     "status": "SUCCESS",
                     "epicoms_status": "INJECTED",
@@ -969,7 +1127,8 @@ class PipelineEngine:
         self,
         job_id: str,
         job: dict[str, Any],
-        file_path: Path,
+        remote_rel_path: str,
+        file_name: str,
         mode: str,
         shared_session: ERPPortalSession | None,
         on_existing_bl: str | None = None,
@@ -987,20 +1146,31 @@ class PipelineEngine:
                     metadata={"mode": "rpa", **meta},
                 )
 
-            with self._rpa_lock:
-                owns_session = shared_session is None
-                session = shared_session or ERPPortalSession(self.config)
+            # Playwright file upload requires a local file path; stage from SharePoint and delete right after upload
+            staged_dir = self.work_dir / job_id
+            staged_path = staged_dir / file_name
+            self.sp.download_to_file(remote_rel_path, staged_path)
+            try:
+                with self._rpa_lock:
+                    owns_session = shared_session is None
+                    session = shared_session or ERPPortalSession(self.config, sharepoint=self.sp)
+                    try:
+                        res = session.upload_bl(
+                            pdf_path=staged_path,
+                            invoice_number=first_inv,
+                            on_existing_bl=on_existing_bl,
+                            on_step=on_rpa_step,
+                        )
+                        return str(res["reference_id"]), res.get("screenshot_path"), str(res.get("status", "uploaded"))
+                    finally:
+                        if owns_session:
+                            session.close()
+            finally:
+                staged_path.unlink(missing_ok=True)
                 try:
-                    res = session.upload_bl(
-                        pdf_path=file_path,
-                        invoice_number=first_inv,
-                        on_existing_bl=on_existing_bl,
-                        on_step=on_rpa_step,
-                    )
-                    return str(res["reference_id"]), res.get("screenshot_path"), str(res.get("status", "uploaded"))
-                finally:
-                    if owns_session:
-                        session.close()
+                    staged_dir.rmdir()
+                except OSError:
+                    pass
 
         if mode == "http":
             endpoint = str(self.epicoms_cfg.get("endpoint_url", "")).strip()
@@ -1010,19 +1180,19 @@ class PipelineEngine:
             api_key = os.environ.get(str(self.epicoms_cfg.get("api_key_env_var", "EPICOMS_API_KEY")))
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             timeout = float(self.epicoms_cfg.get("timeout_seconds", 30))
-            with file_path.open("rb") as fh:
-                resp = requests.post(
-                    endpoint,
-                    headers=headers,
-                    files={"file": (file_path.name, fh, "application/pdf")},
-                    data={
-                        "invoice_number": "; ".join(job["invoice_numbers"]),
-                        "bl_filename": file_path.name,
-                        "source_file": job["source_file"],
-                        "job_id": job_id,
-                    },
-                    timeout=timeout,
-                )
+            pdf_bytes = self.sp.download_bytes(remote_rel_path)
+            resp = requests.post(
+                endpoint,
+                headers=headers,
+                files={"file": (file_name, io.BytesIO(pdf_bytes), "application/pdf")},
+                data={
+                    "invoice_number": "; ".join(job["invoice_numbers"]),
+                    "bl_filename": file_name,
+                    "source_file": job["source_file"],
+                    "job_id": job_id,
+                },
+                timeout=timeout,
+            )
             resp.raise_for_status()
             body = resp.json() if "application/json" in resp.headers.get("content-type", "") else {}
             return str(body.get("reference_id") or body.get("id") or f"HTTP-{resp.status_code}"), None, "uploaded"
@@ -1088,8 +1258,8 @@ class PipelineEngine:
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm == "retry_epicoms":
-            if not job.get("renamed_file") or not job.get("output_path") or not Path(job["output_path"]).is_file():
-                raise ValueError("Cannot retry EpicOMS: renamed PDF does not exist in success/ yet.")
+            if not job.get("renamed_file") or not job.get("output_path") or not self.sp.file_exists(job["output_path"]):
+                raise ValueError("Cannot retry EpicOMS: renamed PDF does not exist in SharePoint Success/ yet.")
             self._record_step(
                 job_id,
                 step="MANUAL_INTERVENTION",
@@ -1128,11 +1298,23 @@ class PipelineEngine:
     # ---------- Governance Reporting & Live Status ----------
 
     @staticmethod
-    def _write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
-        with path.open("w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(rows)
+    def _format_csv_bytes(fieldnames: list[str], rows: list[dict[str, Any]]) -> bytes:
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+        return buf.getvalue().encode("utf-8-sig")
+
+    def _upload_report_csv(self, remote_rel_path: str, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
+        csv_bytes = self._format_csv_bytes(fieldnames, rows)
+        try:
+            self.sp.upload_bytes(remote_rel_path, csv_bytes, content_type="text/csv")
+        except SharePointError as exc:
+            # Keep a local fallback copy if SharePoint write permission is pending or transiently unavailable
+            fallback = self.reports_fallback_dir / Path(remote_rel_path).name
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            fallback.write_bytes(csv_bytes)
+            self._logger.warning("SharePoint report upload failed for %s (%s); cached locally at %s", remote_rel_path, exc, fallback)
 
     def _sync_reports(self, write_failure_report: bool = False) -> None:
         jobs = self.store.list_jobs(limit=5000)
@@ -1160,22 +1342,34 @@ class PipelineEngine:
             for j in jobs
         ]
         with self._fs_lock:
-            self._write_csv(self.reports_dir / "pipeline_report.csv", PIPELINE_REPORT_FIELDS, rows)
+            self._upload_report_csv(
+                join_rel_path(self.reports_folder, "pipeline_report.csv"),
+                PIPELINE_REPORT_FIELDS,
+                rows,
+            )
             if write_failure_report:
                 failed = [r for r in rows if r["status"] == "FAIL"]
                 if failed:
                     day_stamp = datetime.now().strftime("%Y%m%d")
-                    self._write_csv(self.reports_dir / f"failure_report_{day_stamp}.csv", PIPELINE_REPORT_FIELDS, failed)
+                    self._upload_report_csv(
+                        join_rel_path(self.reports_folder, f"failure_report_{day_stamp}.csv"),
+                        PIPELINE_REPORT_FIELDS,
+                        failed,
+                    )
             self._update_monthly_report()
 
     def _update_monthly_report(self) -> None:
         ym = datetime.now().strftime("%Y-%m")
         stats = self.store.get_monthly_stats(ym)
-        monthly_path = self.monthly_report_dir / "Monthly_Performance_Report.csv"
+        monthly_remote = join_rel_path(self.monthly_report_folder, "Monthly_Performance_Report.csv")
         existing: list[dict[str, str]] = []
-        if monthly_path.is_file():
-            with monthly_path.open("r", newline="", encoding="utf-8-sig") as f:
-                existing = list(csv.DictReader(f))
+        try:
+            raw_csv = self.sp.download_bytes(monthly_remote).decode("utf-8-sig")
+            existing = list(csv.DictReader(io.StringIO(raw_csv)))
+        except SharePointNotFoundError:
+            existing = []
+        except SharePointError as exc:
+            self._logger.warning("Could not read existing monthly report from SharePoint (%s); rebuilding current month row.", exc)
 
         updated_row = {
             "Month": ym,
@@ -1194,7 +1388,7 @@ class PipelineEngine:
         if not replaced:
             existing.append(updated_row)
 
-        self._write_csv(monthly_path, MONTHLY_FIELDS, existing)
+        self._upload_report_csv(monthly_remote, MONTHLY_FIELDS, existing)
 
     def get_status(self) -> dict[str, Any]:
         summary = self.store.get_summary_counts()
@@ -1202,12 +1396,15 @@ class PipelineEngine:
             "project_name": self.config.get("project_name"),
             "project_id": self.config.get("project_id"),
             "state": self.state,
-            "watch_folder": str(self.watch_dir),
-            "archive_folder": str(self.archive_dir),
-            "success_folder": str(self.success_dir),
-            "fail_folder": str(self.fail_dir),
-            "output_folder": str(self.reports_dir),
-            "monthly_report_folder": str(self.monthly_report_dir),
+            "storage_mode": "sharepoint_api",
+            "sharepoint_site_url": self.sp.site_url,
+            "sharepoint_base_folder": self.sp.base_folder,
+            "watch_folder": self.sp.display_path(self.watch_folder),
+            "archive_folder": self.sp.display_path(self.archive_folder),
+            "success_folder": self.sp.display_path(self.success_folder),
+            "fail_folder": self.sp.display_path(self.fail_folder),
+            "output_folder": self.sp.display_path(self.reports_folder),
+            "monthly_report_folder": self.sp.display_path(self.monthly_report_folder),
             "poll_interval_seconds": self.poll_interval,
             "workers": self.workers,
             "move_files": self.move_files,

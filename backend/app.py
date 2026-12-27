@@ -7,15 +7,21 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from backend.engine import PipelineEngine
+from backend.sharepoint import (
+    SharePointAuthError,
+    SharePointError,
+    SharePointNotFoundError,
+    SharePointPermissionError,
+    join_rel_path,
+)
 from ocr import load_config
-from pipeline import unique_dest_path
 
 PIPELINE_STAGES = [
-    {"key": "FILE_DETECTED", "order": 1, "label": "File Detected", "description": "New PDF detected in watched shared drive folder."},
+    {"key": "FILE_DETECTED", "order": 1, "label": "File Detected", "description": "New PDF detected in SharePoint Input/ folder."},
     {"key": "OCR_STARTED", "order": 2, "label": "OCR Started", "description": "OCR job picked up by worker."},
     {"key": "OCR_RUNNING", "order": 3, "label": "OCR Running", "description": "Azure OpenAI currently extracting text and invoice number."},
     {"key": "OCR_RETRYING", "order": 3, "label": "OCR Retrying", "description": "Auto-retrying Azure OCR after a transient Technical error."},
@@ -41,7 +47,7 @@ SAFE_UPLOAD_RE = re.compile(r'[^A-Za-z0-9._ -]+')
 
 
 class StartPipelineRequest(BaseModel):
-    input_dir: str | None = Field(default=None, description="Optional override for watched shared-drive folder path.")
+    input_dir: str | None = Field(default=None, description="Optional override for watched SharePoint relative folder path.")
     scan_existing: bool | None = Field(
         default=None,
         description="If true, also enqueue PDFs already sitting in the watch folder. Defaults to Config/config.json.",
@@ -54,7 +60,7 @@ class ScanFolderRequest(BaseModel):
 
 
 class ProcessFileRequest(BaseModel):
-    file_path: str = Field(..., description="Full or workspace-relative path to a PDF file.")
+    file_path: str = Field(..., description="SharePoint relative path (e.g. 'Input/doc.pdf' or 'doc.pdf').")
     force: bool = Field(default=True, description="Process even if this exact file fingerprint was processed earlier.")
 
 
@@ -118,14 +124,19 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
     @app.get("/api/v1/health", tags=["Health & Status"])
     def health(request: Request) -> dict[str, Any]:
         eng = get_engine(request)
+        sp_health = eng.check_sharepoint_health()
         return {
             "status": "ok",
             "project_name": eng.config.get("project_name"),
             "project_id": eng.config.get("project_id"),
             "pipeline_state": eng.state,
+            "storage_mode": "sharepoint_api",
             "azure_deployment": eng.config.get("azure", {}).get("deployment"),
             "epicoms_mode": eng.epicoms_cfg.get("mode", "rpa"),
-            "watch_folder_exists": eng.watch_dir.is_dir(),
+            "sharepoint_connected": bool(sp_health.get("connected")),
+            "sharepoint_site_url": sp_health.get("site_url"),
+            "watch_folder_exists": bool(sp_health.get("connected")),
+            "sharepoint_error": sp_health.get("error"),
         }
 
     @app.get("/api/v1/pipeline/stages", tags=["Health & Status"])
@@ -176,6 +187,12 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
             return eng.start(input_dir=payload.input_dir, scan_existing=payload.scan_existing)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SharePointPermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except SharePointAuthError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        except SharePointError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/v1/pipeline/pause", tags=["Pipeline Controls"])
     def pause_pipeline(request: Request) -> dict[str, Any]:
@@ -197,6 +214,10 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
             detected = eng.scan_folder(include_existing=payload.include_existing, max_files=payload.max_files)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SharePointPermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except SharePointError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {"detected_count": len(detected), "jobs": detected}
 
     # ---------- Jobs & Step Tracking ----------
@@ -223,15 +244,16 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
     @app.post("/api/v1/jobs/process-file", status_code=202, tags=["Jobs & Step Tracking"])
     def process_file(request: Request, body: ProcessFileRequest) -> dict[str, Any]:
         eng = get_engine(request)
-        path = Path(body.file_path)
-        if not path.is_absolute():
-            path = (eng.watch_dir / path).resolve() if not path.exists() else path.resolve()
         try:
-            return eng.enqueue_single_file(path, force=body.force)
+            return eng.enqueue_single_file(body.file_path, force=body.force)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SharePointPermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except SharePointError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.post("/api/v1/jobs/upload", status_code=202, tags=["Jobs & Step Tracking"])
     async def upload_pdf(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
@@ -245,13 +267,12 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
         if not content:
             raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
 
-        eng.watch_dir.mkdir(parents=True, exist_ok=True)
-        dest = unique_dest_path(eng.watch_dir, safe_name)
-        # Ensure resolved upload destination cannot escape watch_dir
-        if dest.resolve().parent != eng.watch_dir.resolve():
-            raise HTTPException(status_code=400, detail="Invalid upload filename.")
-        dest.write_bytes(content)
-        return eng.enqueue_single_file(dest, force=True)
+        try:
+            return eng.upload_and_enqueue_pdf(safe_name, content)
+        except SharePointPermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except SharePointError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     # ---------- Manual Intervention ----------
 
@@ -288,30 +309,51 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
     @app.get("/api/v1/reports", tags=["Logs & Reports"])
     def list_reports(request: Request) -> dict[str, Any]:
         eng = get_engine(request)
-        files: list[Path] = []
-        for folder in (eng.reports_dir, eng.monthly_report_dir):
-            if folder.is_dir():
-                files.extend(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in {".csv", ".json"})
-        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        reports: list[dict[str, Any]] = []
+        for folder in (eng.reports_folder, eng.monthly_report_folder):
+            try:
+                items = eng.sp.list_files(folder, exts={".csv", ".json"})
+            except SharePointNotFoundError:
+                continue
+            except SharePointError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+            for item in items:
+                reports.append(
+                    {
+                        "filename": item["name"],
+                        "folder": folder,
+                        "size_bytes": item["size"],
+                        "last_modified": item["lastModifiedDateTime"],
+                        "download_url": f"/api/v1/reports/{item['name']}",
+                    }
+                )
+        reports.sort(key=lambda r: r.get("last_modified") or "", reverse=True)
         return {
-            "output_dir": str(eng.reports_dir),
-            "monthly_report_dir": str(eng.monthly_report_dir),
-            "reports": [
-                {"filename": p.name, "folder": p.parent.name, "size_bytes": p.stat().st_size, "download_url": f"/api/v1/reports/{p.name}"}
-                for p in files
-            ],
+            "output_dir": eng.sp.display_path(eng.reports_folder),
+            "monthly_report_dir": eng.sp.display_path(eng.monthly_report_folder),
+            "reports": reports,
         }
 
     @app.get("/api/v1/reports/{filename}", tags=["Logs & Reports"])
-    def download_report(request: Request, filename: str) -> FileResponse:
+    def download_report(request: Request, filename: str) -> Response:
         if Path(filename).name != filename or Path(filename).suffix.lower() not in {".csv", ".json"}:
             raise HTTPException(status_code=400, detail="Invalid report filename.")
         eng = get_engine(request)
-        for folder in (eng.reports_dir.resolve(), eng.monthly_report_dir.resolve()):
-            target = (folder / filename).resolve()
-            if target.parent == folder and target.is_file():
-                return FileResponse(path=str(target), filename=target.name)
-        raise HTTPException(status_code=404, detail=f"Report '{filename}' not found.")
+        media_type = "application/json" if filename.lower().endswith(".json") else "text/csv; charset=utf-8"
+        for folder in (eng.reports_folder, eng.monthly_report_folder):
+            remote_path = join_rel_path(folder, filename)
+            try:
+                data = eng.sp.download_bytes(remote_path)
+                return Response(
+                    content=data,
+                    media_type=media_type,
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                )
+            except SharePointNotFoundError:
+                continue
+            except SharePointError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=404, detail=f"Report '{filename}' not found in SharePoint.")
 
     return app
 

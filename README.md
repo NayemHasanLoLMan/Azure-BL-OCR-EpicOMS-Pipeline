@@ -1,15 +1,16 @@
 # Azure BL OCR & EpicOMS RPA Pipeline
 
 **Project ID:** `EPIC-RPA-BL-OCR-001`  
-Production-ready automation following the EPIC Group RPA Governance Standard: continuously watches the synced SharePoint `Input\` folder for incoming BL/AWB/FCR PDFs, extracts the commercial invoice number via Azure OpenAI (`gpt-6.3-astra`), renames each PDF to `BL-<invoice_number>.pdf` in `Success\` (archiving originals in `Archive\`), uploads and saves it in **EPICOMS OCSF** (`WebFrmExportInvoiceregister` → `Original BL*`), and exposes live step tracking + manual intervention over FastAPI & SSE.
+Production-ready automation following the EPIC Group RPA Governance Standard: continuously watches the SharePoint `Input/` folder via **Microsoft Graph API** (no local OneDrive sync needed), extracts the commercial invoice number via Azure OpenAI (`gpt-6.3-astra`), renames each PDF to `BL-<invoice_number>.pdf` in SharePoint `Success/` (archiving originals in `Archive/`), uploads and saves it in **EPICOMS OCSF** (`WebFrmExportInvoiceregister` → `Original BL*`), and exposes live step tracking + manual intervention over FastAPI & SSE.
 
 ## Project Structure
 
 | Path | Purpose |
 |---|---|
-| `Config/config.json` | Non-secret config: SharePoint relative folders, Azure deployment, dual-queue worker & retry settings, OCSF RPA selectors, `on_existing_bl` policy, API host/port. Never store credentials here. |
+| `Config/config.json` | Non-secret config: SharePoint base & relative folders, Azure deployment, dual-queue worker & retry settings, OCSF RPA selectors, `on_existing_bl` policy, API host/port. Never store credentials here. |
+| `backend/sharepoint.py` | Thread-safe Microsoft Graph SharePoint API client (Entra ID client credentials, token refresh, 429/5xx retries, pagination, >4 MB chunked upload sessions, atomic move/rename, health checks). |
 | `backend/app.py` | FastAPI REST + SSE backend (`/api/v1/*`, Swagger UI at `/docs`). |
-| `backend/engine.py` | Dual-queue engine: non-blocking folder watcher, 4 parallel OCR workers, 1 dedicated RPA worker, Technical/Data retries, auth circuit breaker, crash recovery, rotating logs, CSV/monthly reports. |
+| `backend/engine.py` | Dual-queue engine: non-blocking SharePoint folder watcher, 4 parallel OCR workers, 1 dedicated RPA worker, Technical/Data retries, auth circuit breaker, crash recovery, rotating logs, SharePoint CSV/monthly reports. |
 | `backend/erp_rpa.py` | Playwright Microsoft Edge RPA (`ERPPortalSession`) for live OCSF login, cookieless `(S(...))` session navigation, Edit search, row selection, invoice match guard, existing-BL guard, `Original BL*` upload, and Save. |
 | `backend/store.py` | Local SQLite persistence (`Logs/pipeline_state.db` in WAL mode) for jobs, step timelines, retries, durations, and extraction logs + thread-safe SSE `EventBus`. |
 | `scripts/` | Windows background runner & auto-startup scripts (`start_background.ps1`, `stop_background.ps1`, `status_background.ps1`, `install_startup.ps1`). |
@@ -17,23 +18,23 @@ Production-ready automation following the EPIC Group RPA Governance Standard: co
 | `run_api.py` | Starts the FastAPI backend (`http://127.0.0.1:8000`) and auto-starts the continuous `Input\` folder watcher (`watcher.auto_start: true`). |
 | `Documentation/` | `BL_OCR_Automation_Governance.docx`, `Process_Flow.md`, `Data_and_Field_Mapping.md`, `Screenshots.md`, and `Azure_BL_OCR_Pipeline.postman_collection.json`. |
 
-## SharePoint Sync Folder Layout (`SHAREPOINT_SYNC_DIR`)
-- `Input\` — Drop incoming BL PDFs here to trigger processing.
-- `Archive\` — Original incoming PDFs moved here once renamed into `Success\`.
-- `Success\` — Renamed `BL-<invoice_number>.pdf` files uploaded to OCSF.
-- `Fail\` — PDFs requiring manual intervention (missing invoice, corrupt PDF, etc.).
-- `Output\` — Live `pipeline_report.csv`, daily `failure_report_YYYYMMDD.csv`, and `bl_results.*`.
-- `MonthlyReport\` — Auto-updated `Monthly_Performance_Report.csv`.
-- `Logs\` — Rotating `backend_pipeline.log` and `rpa_screenshots\`.
-- `Config\` & `Documentation\` — Non-secret config mirror and governance docs.
+## SharePoint Folder Layout (`SHAREPOINT_BASE_FOLDER` via Graph API)
+- `Input/` — Drop incoming BL PDFs here to trigger processing.
+- `Archive/` — Original incoming PDFs moved here once renamed into `Success/`.
+- `Success/` — Renamed `BL-<invoice_number>.pdf` files uploaded to OCSF.
+- `Fail/` — PDFs requiring manual intervention (missing invoice, corrupt PDF, etc.).
+- `Output/` — Live `pipeline_report.csv`, daily `failure_report_YYYYMMDD.csv`, and `bl_results.*`.
+- `MonthlyReport/` — Auto-updated `Monthly_Performance_Report.csv`.
+- `Logs/rpa_screenshots/` — ERP RPA evidence screenshots uploaded to SharePoint (local rotating `Logs/backend_pipeline.log` and SQLite `Logs/pipeline_state.db` stay local).
 
 ## Setup
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 Copy-Item .env.example .env
-# Fill in AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_API_KEY, ERP_PORTAL_URL, ERP_USERNAME, ERP_PASSWORD, SHAREPOINT_SYNC_DIR
+# Fill in AZURE_OPENAI_*, ERP_*, and SHAREPOINT_TENANT_ID / CLIENT_ID / CLIENT_SECRET / SITE_URL / BASE_FOLDER
 ```
+*(Ensure the Entra App Registration has **`Sites.Selected`** with **`write`** permission granted on the target SharePoint site.)*
 
 ## Running the Service
 

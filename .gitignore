@@ -20,6 +20,8 @@ Logs/*.db
 Logs/*.db-wal
 Logs/*.db-shm
 Logs/rpa_screenshots/
+Logs/.sp_work/
+Logs/reports_fallback/
 pipeline_output/
 Reports/bl_results.csv
 Reports/bl_results.json

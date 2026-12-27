@@ -3,12 +3,14 @@ import json
 import os
 import re
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urljoin
 
-from ocr import load_config, load_dotenv, resolve_data_path
+from backend.sharepoint import SharePointClient, create_sharepoint_client, join_rel_path, normalize_rel_path
+from ocr import load_config, load_dotenv, resolve_project_path
 
 StepCallback = Callable[[str, str, dict[str, Any]], None]
 
@@ -108,13 +110,30 @@ class SaveRejectedError(RPAError):
     retryable = False
 
 
-def _safe_screenshot(page, screenshots_dir: Path, prefix: str, label: str) -> str | None:
+def _safe_screenshot(
+    page,
+    screenshots_dir: Path,
+    prefix: str,
+    label: str,
+    sharepoint: SharePointClient | None = None,
+    remote_dir: str = "Logs/rpa_screenshots",
+) -> str | None:
     try:
-        screenshots_dir.mkdir(parents=True, exist_ok=True)
         safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("_") or "unknown"
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out = screenshots_dir / f"{prefix}_{safe_label}_{stamp}.png"
-        page.screenshot(path=str(out), full_page=True)
+        filename = f"{prefix}_{safe_label}_{stamp}.png"
+        png_bytes = page.screenshot(full_page=True)
+        if sharepoint is not None:
+            remote_path = join_rel_path(remote_dir, filename)
+            try:
+                sharepoint.upload_bytes(remote_path, png_bytes, content_type="image/png")
+                return sharepoint.display_path(remote_path)
+            except Exception:
+                # Fall back to local disk if SharePoint write access is unavailable so evidence is never lost
+                pass
+        screenshots_dir.mkdir(parents=True, exist_ok=True)
+        out = screenshots_dir / filename
+        out.write_bytes(png_bytes)
         return str(out)
     except Exception:
         return None
@@ -123,7 +142,12 @@ def _safe_screenshot(page, screenshots_dir: Path, prefix: str, label: str) -> st
 class ERPPortalSession:
     """Reusable single-browser Playwright session with comprehensive ERP exception guards."""
 
-    def __init__(self, config: dict[str, Any] | None = None, headless: bool | None = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any] | None = None,
+        headless: bool | None = None,
+        sharepoint: SharePointClient | None = None,
+    ) -> None:
         load_dotenv()
         self.config = config or load_config()
         self.rpa_cfg = self.config.get("epicoms", {}).get("rpa", {})
@@ -135,7 +159,10 @@ class ERPPortalSession:
         self.headless = bool(self.rpa_cfg.get("headless", True)) if headless is None else headless
         self.timeout_ms = int(self.rpa_cfg.get("timeout_ms", 20000))
         self.on_existing_bl = str(self.rpa_cfg.get("on_existing_bl", "fail")).strip().lower()
-        self.screenshots_dir = resolve_data_path(str(self.rpa_cfg.get("screenshots_dir", "Logs/rpa_screenshots")))
+        raw_shots = str(self.rpa_cfg.get("screenshots_dir", "Logs/rpa_screenshots"))
+        self.screenshots_dir = resolve_project_path(raw_shots)
+        self.screenshots_remote_dir = normalize_rel_path(raw_shots)
+        self.sharepoint = sharepoint
 
         self._pw = None
         self._browser = None
@@ -168,23 +195,33 @@ class ERPPortalSession:
         self._browser = None
         self._pw = None
 
+    def _capture_shot(self, page, prefix: str, label: str) -> str | None:
+        return _safe_screenshot(
+            page,
+            self.screenshots_dir,
+            prefix,
+            label,
+            sharepoint=self.sharepoint,
+            remote_dir=self.screenshots_remote_dir,
+        )
+
     def _goto_checked(self, url: str, step: str, label: str) -> None:
         page = self._page
         try:
             resp = page.goto(url, wait_until="networkidle")
         except Exception as exc:
-            shot = _safe_screenshot(page, self.screenshots_dir, "url_unavailable", label)
+            shot = self._capture_shot(page, "url_unavailable", label)
             raise PortalUnavailableError(f"ERP URL unavailable ({url}): {exc}", step=step, screenshot_path=shot) from exc
 
         if resp is not None and resp.status >= 400:
-            shot = _safe_screenshot(page, self.screenshots_dir, f"http_{resp.status}", label)
+            shot = self._capture_shot(page, f"http_{resp.status}", label)
             raise PortalUnavailableError(
                 f"ERP URL returned HTTP {resp.status}: {url}", step=step, screenshot_path=shot
             )
 
         body_lower = " ".join(page.locator("body").inner_text().split()).lower()
         if any(m in body_lower for m in SERVER_ERROR_MARKERS) and "AppUserLogInStatus" not in page.url:
-            shot = _safe_screenshot(page, self.screenshots_dir, "server_error", label)
+            shot = self._capture_shot(page, "server_error", label)
             raise PortalUnavailableError(
                 f"ERP portal returned server error page at {page.url}: {body_lower[:180]}",
                 step=step,
@@ -215,7 +252,7 @@ class ERPPortalSession:
 
     def _assert_session_alive(self, step: str, label: str) -> None:
         if not self._is_logged_in():
-            shot = _safe_screenshot(self._page, self.screenshots_dir, "session_expired", label)
+            shot = self._capture_shot(self._page, "session_expired", label)
             raise SessionExpiredError(
                 f"ERP session expired or redirected to login during {step} (url={self._page.url}).",
                 step=step,
@@ -318,7 +355,7 @@ class ERPPortalSession:
         if (err_sel and page.locator(err_sel).count() > 0) or "AppUserLogInStatus" in page.url:
             err_text = " ".join(page.locator("body").inner_text().split())[:240]
             lower_err = err_text.lower()
-            shot = _safe_screenshot(page, self.screenshots_dir, "login_failed", label)
+            shot = self._capture_shot(page, "login_failed", label)
             if any(k in lower_err for k in ("already log", "already sign", "active session", "multiple login")):
                 raise AlreadyLoggedInError(
                     f"ERP account already logged in elsewhere: {err_text}", step="RPA_LOGIN", screenshot_path=shot
@@ -409,7 +446,7 @@ class ERPPortalSession:
             # Fast fail when OCSF explicitly reports 0 records found
             body_text = " ".join(page.locator("body").inner_text().split())
             if "0 record(s) found" in body_text.lower() or "no record" in body_text.lower():
-                shot = _safe_screenshot(page, self.screenshots_dir, "not_found", invoice_clean)
+                shot = self._capture_shot(page, "not_found", invoice_clean)
                 raise InvoiceNotFoundError(
                     f"Invoice '{invoice_clean}' not found in ERP portal (0 records).",
                     step=current_step,
@@ -421,7 +458,7 @@ class ERPPortalSession:
             try:
                 rows_locator.first.wait_for(state="visible", timeout=min(self.timeout_ms, 5000))
             except PlaywrightTimeoutError as exc:
-                shot = _safe_screenshot(page, self.screenshots_dir, "not_found", invoice_clean)
+                shot = self._capture_shot(page, "not_found", invoice_clean)
                 raise InvoiceNotFoundError(
                     f"Invoice '{invoice_clean}' not found in ERP portal.",
                     step=current_step,
@@ -440,7 +477,7 @@ class ERPPortalSession:
                 if len(exact_indices) == 1:
                     row_locator = rows_locator.nth(exact_indices[0])
                 else:
-                    shot = _safe_screenshot(page, self.screenshots_dir, "ambiguous", invoice_clean)
+                    shot = self._capture_shot(page, "ambiguous", invoice_clean)
                     raise AmbiguousInvoiceError(
                         f"Multiple records ({match_count}) matched invoice '{invoice_clean}'; manual selection required.",
                         step=current_step,
@@ -471,7 +508,7 @@ class ERPPortalSession:
                 loaded_box.wait_for(state="visible")
                 loaded_val = loaded_box.input_value().strip()
                 if loaded_val.lower() != invoice_clean.lower():
-                    shot = _safe_screenshot(page, self.screenshots_dir, "mismatch", invoice_clean)
+                    shot = self._capture_shot(page, "mismatch", invoice_clean)
                     raise InvoiceMismatchError(
                         f"Loaded invoice '{loaded_val}' does not match expected '{invoice_clean}'.",
                         step=current_step,
@@ -481,7 +518,7 @@ class ERPPortalSession:
             # Check if an Original BL file is already uploaded on this invoice
             existing_bl = self._detect_existing_bl(page)
             if existing_bl and existing_policy != "overwrite":
-                shot = _safe_screenshot(page, self.screenshots_dir, "already_uploaded", invoice_clean)
+                shot = self._capture_shot(page, "already_uploaded", invoice_clean)
                 if existing_policy == "skip":
                     return {
                         "status": "skipped_already_uploaded",
@@ -520,7 +557,7 @@ class ERPPortalSession:
             err_sel = str(self.selectors.get("save_error_indicator", "")).strip()
             page_text = " ".join(page.locator("body").inner_text().split())
             if "error in operation" in page_text.lower() or (err_sel and page.locator(err_sel).first.is_visible()):
-                shot = _safe_screenshot(page, self.screenshots_dir, "save_error", invoice_clean)
+                shot = self._capture_shot(page, "save_error", invoice_clean)
                 raise SaveRejectedError(f"ERP Save returned error: {page_text[:220]}", step=current_step, screenshot_path=shot)
 
             bad_dialog = next(
@@ -532,7 +569,7 @@ class ERPPortalSession:
                 None,
             )
             if bad_dialog:
-                shot = _safe_screenshot(page, self.screenshots_dir, "save_dialog_error", invoice_clean)
+                shot = self._capture_shot(page, "save_dialog_error", invoice_clean)
                 raise SaveRejectedError(f"ERP Save rejected via dialog: {bad_dialog}", step=current_step, screenshot_path=shot)
 
             success_sel = str(self.selectors.get("success_indicator", "")).strip()
@@ -540,7 +577,7 @@ class ERPPortalSession:
                 page.locator(success_sel).first.wait_for(state="visible")
 
             success_shot = (
-                _safe_screenshot(page, self.screenshots_dir, "saved", invoice_clean)
+                self._capture_shot(page, "saved", invoice_clean)
                 if (capture_success_screenshot or save_shot_cfg)
                 else None
             )
@@ -557,7 +594,7 @@ class ERPPortalSession:
         except RPAError:
             raise
         except Exception as exc:
-            shot = _safe_screenshot(self._page, self.screenshots_dir, "error", invoice_clean) if self.is_open else None
+            shot = self._capture_shot(self._page, "error", invoice_clean) if self.is_open else None
             raise RPAError(f"{current_step} failed: {exc}", step=current_step, screenshot_path=shot) from exc
 
 
@@ -569,8 +606,9 @@ def upload_bl_via_rpa(
     on_existing_bl: str | None = None,
     capture_success_screenshot: bool = False,
     on_step: StepCallback | None = None,
+    sharepoint: SharePointClient | None = None,
 ) -> dict[str, Any]:
-    session = ERPPortalSession(config=config, headless=headless)
+    session = ERPPortalSession(config=config, headless=headless, sharepoint=sharepoint)
     try:
         return session.upload_bl(
             pdf_path=pdf_path,
@@ -588,7 +626,7 @@ def main(argv: list[str] | None = None) -> int:
         description="RPA bot: login to ERP portal, search invoice number, attach BL PDF, and Save."
     )
     parser.add_argument("--invoice", required=True, help="Invoice number to search in the ERP portal")
-    parser.add_argument("--pdf", type=Path, help="Path to renamed BL PDF (defaults to Success/BL-<invoice>.pdf)")
+    parser.add_argument("--pdf", type=Path, help="Local path to renamed BL PDF (defaults to downloading Success/BL-<invoice>.pdf from SharePoint)")
     parser.add_argument("--on-existing-bl", choices=["fail", "skip", "overwrite"], default=None, help="Policy if Original BL is already uploaded")
     parser.add_argument("--headed", action="store_true", help="Show Edge browser window during execution")
     parser.add_argument("--capture-success", action="store_true", help="Save confirmation screenshot on success")
@@ -597,20 +635,29 @@ def main(argv: list[str] | None = None) -> int:
     def log_step(step: str, msg: str, _meta: dict[str, Any]) -> None:
         print(f"[{step}] {msg}", flush=True)
 
+    cfg = load_config()
+    sp: SharePointClient | None = None
+    tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
         pdf_path = args.pdf
         if pdf_path is None:
-            cfg = load_config()
-            success_dir = resolve_data_path(cfg.get("paths", {}).get("success_dir", "Success"))
+            sp = create_sharepoint_client(cfg)
+            success_folder = str(cfg.get("paths", {}).get("success_dir", "Success"))
             prefix = str(cfg.get("pipeline", {}).get("filename_prefix", "BL-"))
-            pdf_path = success_dir / f"{prefix}{args.invoice.strip()}.pdf"
+            filename = f"{prefix}{args.invoice.strip()}.pdf"
+            remote_pdf = join_rel_path(success_folder, filename)
+            tmp_dir = tempfile.TemporaryDirectory(prefix="sp_rpa_")
+            pdf_path = Path(tmp_dir.name) / filename
+            sp.download_to_file(remote_pdf, pdf_path)
         result = upload_bl_via_rpa(
             pdf_path=pdf_path,
             invoice_number=args.invoice,
+            config=cfg,
             headless=(False if args.headed else None),
             on_existing_bl=args.on_existing_bl,
             capture_success_screenshot=args.capture_success,
             on_step=log_step,
+            sharepoint=sp,
         )
     except Exception as exc:
         shot = getattr(exc, "screenshot_path", None)
@@ -619,6 +666,11 @@ def main(argv: list[str] | None = None) -> int:
         if shot:
             print(f"Failure screenshot: {shot}", file=sys.stderr)
         return 1
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
+        if sp is not None:
+            sp.close()
 
     print(json.dumps(result, indent=2))
     return 0

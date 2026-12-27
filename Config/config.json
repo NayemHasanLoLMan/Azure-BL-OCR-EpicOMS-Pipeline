@@ -7,6 +7,13 @@
     "api_key_env_var": "AZURE_OPENAI_API_KEY",
     "max_retries": 3
   },
+  "sharepoint": {
+    "site_url": "",
+    "base_folder": "CnL Automations/Original BL Upload",
+    "drive_name": "",
+    "timeout_seconds": 30,
+    "max_retries": 3
+  },
   "paths": {
     "input_dir": "Input",
     "archive_dir": "Archive",
