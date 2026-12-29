@@ -34,7 +34,7 @@ from ocr import (
     parse_document_bytes,
     resolve_project_path,
 )
-from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename
+from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename, clean_invoice_numbers
 
 PIPELINE_REPORT_FIELDS = [
     "job_id",
@@ -708,7 +708,7 @@ class PipelineEngine:
                         deployment,
                         max_pdf_mb=self.max_pdf_mb,
                     )
-                    invoices = extracted.invoice_numbers
+                    invoices = clean_invoice_numbers(extracted.invoice_numbers)
                     last_exc = None
                     break
                 except InvalidDocumentError as exc:
@@ -1218,22 +1218,23 @@ class PipelineEngine:
         existing_policy = "overwrite" if force_overwrite else None
 
         if action_norm == "override_invoice":
-            if not invoice_numbers or not build_bl_filename(invoice_numbers, prefix=self.filename_prefix):
+            cleaned_invoices = clean_invoice_numbers(invoice_numbers or [])
+            if not cleaned_invoices or not build_bl_filename(cleaned_invoices, prefix=self.filename_prefix):
                 raise ValueError("override_invoice requires at least one valid invoice number.")
             self._record_step(
                 job_id,
                 step="MANUAL_INTERVENTION",
                 step_status="manual",
-                message=f"Manual invoice override -> {invoice_numbers}. {note}".strip(),
+                message=f"Manual invoice override -> {cleaned_invoices}. {note}".strip(),
                 job_updates={
                     "status": "RUNNING",
-                    "invoice_numbers": invoice_numbers,
+                    "invoice_numbers": cleaned_invoices,
                     "manual_override": 1,
                     "error_type": "",
                     "error_code": "",
                     "error_message": "",
                 },
-                metadata={"action": action_norm, "invoice_numbers": invoice_numbers, "force_overwrite": force_overwrite, "note": note},
+                metadata={"action": action_norm, "invoice_numbers": cleaned_invoices, "force_overwrite": force_overwrite, "note": note},
             )
             if self._rename_to_success(job_id):
                 if proceed_to_epicoms:

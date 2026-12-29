@@ -16,7 +16,7 @@ Production-ready automation following the EPIC Group RPA Governance Standard: co
 | `scripts/` | Windows background runner & auto-startup scripts (`start_background.ps1`, `stop_background.ps1`, `status_background.ps1`, `install_startup.ps1`). |
 | `ocr.py` & `pipeline.py` | Shared Azure OpenAI parser, PDF validation, filename sanitization, and standalone batch CLIs. |
 | `run_api.py` | Starts the FastAPI backend (`http://127.0.0.1:8000`) and auto-starts the continuous `Input\` folder watcher (`watcher.auto_start: true`). |
-| `Documentation/` | `BL_OCR_Automation_Governance.docx`, `Process_Flow.md`, `Data_and_Field_Mapping.md`, `Screenshots.md`, and `Azure_BL_OCR_Pipeline.postman_collection.json`. |
+| `Documentation/` | `Automation_Governance_Standard.docx`, `BL_OCR_Automation_Governance.docx`, `Process_Flow.md`, `Data_and_Field_Mapping.md`, `Screenshots.md`, and `Azure_BL_OCR_Pipeline.postman_collection.json`. |
 
 ## SharePoint Folder Layout (`SHAREPOINT_BASE_FOLDER` via Graph API)
 - `Input/` — Drop incoming BL PDFs here to trigger processing.

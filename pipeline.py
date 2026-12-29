@@ -23,15 +23,26 @@ from ocr import (
 )
 
 INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+INVOICE_LABEL_PREFIX = re.compile(
+    r"^(?:(?:commercial\s+)?invoice(?:\s*(?:no\.?|number|#))?\s*[:#.]?\s*"
+    r"|inv\.?\s*(?:no\.?|number)\s*[:#.]?\s*"
+    r"|inv\s*[:#]\s*)",
+    re.IGNORECASE,
+)
+TRAILING_DATE_RE = re.compile(r"\s+(?:invoice\s+)?(?:date|dt)\b.*$", re.IGNORECASE)
+PLACEHOLDER_INVOICES = {"n/a", "na", "none", "null", "nil", "unknown", "as per invoice"}
 REPORT_FIELDS = ["source_file", "status", "error_type", "invoice_numbers", "output_file", "reason"]
 
 INVOICE_PROMPT = (
-    "OCR all pages of this shipping document (including scanned pages and attachments) "
-    "and extract ONLY the commercial invoice number(s) (e.g., labeled 'INVOICE NO', "
-    "'INV NO', 'INV#', 'COMMERCIAL INVOICE NO'). "
-    "Do NOT include B/L, AWB, FCR, PO, EXP, S/C, L/C, Booking, Container, Seal, "
-    "or Shipping Bill numbers. Return each invoice number verbatim in invoice_numbers, "
-    "or [] if no invoice number is present."
+    "OCR every page of this shipping document (including scanned pages, attachments, "
+    "and continuation/follow-on pages) and extract ONLY the commercial invoice number(s) "
+    "(e.g., labeled 'INVOICE NO', 'INV NO', 'INV#', 'INV:', 'Invoice Number', or 'COMMERCIAL INVOICE NO'; "
+    "the label or value may wrap onto the next line). "
+    "Return ONLY the raw invoice code itself — strip any label prefix, trailing punctuation (',', ';', '.'), "
+    "and adjacent dates ('DT:', 'DATE:'). "
+    "Do NOT include B/L, AWB, FCR, PO, Style, HS Code, EXP, S/C, L/C, Booking, Container, Seal, "
+    "Shipping Bill, Bill of Entry, Document/Reference, DO, UD, Tax/BIN/EORI, or placeholder text like 'AS PER INVOICE'. "
+    "Return each unique invoice number in invoice_numbers, or [] if none is present."
 )
 
 
@@ -39,11 +50,30 @@ class InvoiceExtraction(BaseModel):
     invoice_numbers: list[str]
 
 
+def clean_invoice_numbers(invoice_numbers: list[str]) -> list[str]:
+    cleaned_list: list[str] = []
+    seen: set[str] = set()
+    for raw in invoice_numbers:
+        val = re.sub(r"\s+", " ", raw.strip())
+        if val.lower() in PLACEHOLDER_INVOICES:
+            continue
+        val = INVOICE_LABEL_PREFIX.sub("", val)
+        val = TRAILING_DATE_RE.sub("", val)
+        val = val.strip(" \t\r\n.,;:")
+        if not val or val.lower() in PLACEHOLDER_INVOICES or not any(ch.isalnum() for ch in val):
+            continue
+        key = val.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned_list.append(val)
+    return cleaned_list
+
+
 def build_bl_filename(invoice_numbers: list[str], prefix: str = "BL-", suffix: str = ".pdf") -> str | None:
     parts: list[str] = []
     seen: set[str] = set()
-    for raw in invoice_numbers:
-        cleaned = re.sub(r"\s+", " ", INVALID_FILENAME_CHARS.sub("_", raw.strip())).strip(" .")
+    for inv in clean_invoice_numbers(invoice_numbers):
+        cleaned = re.sub(r"\s+", " ", INVALID_FILENAME_CHARS.sub("_", inv)).strip(" .")
         if cleaned and cleaned.lower() not in seen:
             seen.add(cleaned.lower())
             parts.append(cleaned)
@@ -108,7 +138,7 @@ def run_sharepoint_pipeline(
                 extracted = parse_document_bytes(
                     item["name"], raw_bytes, InvoiceExtraction, INVOICE_PROMPT, client, deployment, max_pdf_mb=max_pdf_mb
                 )
-                return item, raw_bytes, extracted.invoice_numbers, None, ""
+                return item, raw_bytes, clean_invoice_numbers(extracted.invoice_numbers), None, ""
             except InvalidDocumentError as exc:
                 return item, None, None, str(exc), "Data"
             except Exception as exc:
@@ -196,27 +226,30 @@ def run_pipeline(
     logger, log_path = setup_run_logger("pipeline", logs_dir)
     pdfs = collect_files(input_path, exts={".pdf"})
     client, deployment = create_client(config)
+    max_pdf_mb = float(config.get("pipeline", {}).get("max_pdf_mb", DEFAULT_MAX_PDF_MB))
 
     success_dir.mkdir(parents=True, exist_ok=True)
     fail_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Starting BL rename pipeline for %d PDF(s) from %s", len(pdfs), input_path)
 
-    def ocr_one(pdf: Path) -> tuple[Path, list[str] | None, str | None]:
+    def ocr_one(pdf: Path) -> tuple[Path, list[str] | None, str | None, str]:
         try:
-            extracted = parse_document(pdf, InvoiceExtraction, INVOICE_PROMPT, client, deployment)
-            return pdf, extracted.invoice_numbers, None
+            extracted = parse_document(pdf, InvoiceExtraction, INVOICE_PROMPT, client, deployment, max_pdf_mb=max_pdf_mb)
+            return pdf, clean_invoice_numbers(extracted.invoice_numbers), None, ""
+        except InvalidDocumentError as exc:
+            return pdf, None, str(exc), "Data"
         except Exception as exc:
-            return pdf, None, str(exc)
+            return pdf, None, str(exc), "Technical"
 
-    ocr_results: dict[str, tuple[list[str] | None, str | None]] = {}
+    ocr_results: dict[str, tuple[list[str] | None, str | None, str]] = {}
     total = len(pdfs)
     done = 0
 
     # shortcut: fixed thread pool without adaptive rate-limit backoff; lower --workers if Azure throttles
     with ThreadPoolExecutor(max_workers=max(1, min(workers, total))) as pool:
         for future in as_completed(pool.submit(ocr_one, pdf) for pdf in pdfs):
-            pdf, invoices, err = future.result()
-            ocr_results[pdf.name] = (invoices, err)
+            pdf, invoices, err, err_type = future.result()
+            ocr_results[pdf.name] = (invoices, err, err_type)
             done += 1
             tag = ", ".join(invoices) if invoices else (err or "no invoice found")
             logger.info("[%d/%d] OCR %s -> %s", done, total, pdf.name, tag)
@@ -225,7 +258,7 @@ def run_pipeline(
     transfer = shutil.move if move else shutil.copy2
     report_rows: list[dict] = []
     for pdf in pdfs:
-        invoices, err = ocr_results[pdf.name]
+        invoices, err, err_type = ocr_results[pdf.name]
         new_name = build_bl_filename(invoices or [], prefix=prefix, suffix=pdf.suffix.lower()) if err is None else None
         if new_name:
             dest = unique_dest_path(success_dir, new_name)
@@ -247,7 +280,7 @@ def run_pipeline(
                 {
                     "source_file": pdf.name,
                     "status": "fail",
-                    "error_type": "Technical" if err else "Data",
+                    "error_type": err_type or ("Technical" if err else "Data"),
                     "invoice_numbers": "",
                     "output_file": str(dest),
                     "reason": err or "No invoice number found",
@@ -289,7 +322,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("path", nargs="?", default=None, help="Local PDF/folder or SharePoint folder (defaults to SharePoint Input/)")
     parser.add_argument("--out", type=Path, default=None, help="Local output override (only used when passing a local path)")
-    parser.add_argument("--move", action="store_true", default=default_move, help="Archive/move originals out of Input/")
+    parser.add_argument(
+        "--move",
+        action=argparse.BooleanOptionalAction,
+        default=default_move,
+        help="Archive/move originals out of Input/ (use --no-move to copy instead)",
+    )
     parser.add_argument("--workers", type=int, default=default_workers, help="Parallel API requests")
     args = parser.parse_args(argv)
 
