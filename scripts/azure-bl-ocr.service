@@ -1,0 +1,20 @@
+[Unit]
+Description=Azure PO OCR and EpicOMS Pipeline
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Desktop/Azure-BL-OCR-EpicOMS-Pipeline
+EnvironmentFile=%h/Desktop/Azure-BL-OCR-EpicOMS-Pipeline/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/Desktop/Azure-BL-OCR-EpicOMS-Pipeline/.venv/bin/python run_api.py
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=default.target

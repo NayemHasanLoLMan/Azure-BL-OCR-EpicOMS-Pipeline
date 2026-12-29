@@ -35,7 +35,7 @@ from ocr import (
     parse_document_bytes,
     resolve_project_path,
 )
-from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_bl_filename, clean_invoice_numbers
+from pipeline import INVOICE_PROMPT, InvoiceExtraction, build_po_filename
 
 PIPELINE_REPORT_FIELDS = [
     "job_id",
@@ -46,6 +46,7 @@ PIPELINE_REPORT_FIELDS = [
     "error_code",
     "retry_count",
     "invoice_numbers",
+    "po_numbers",
     "renamed_file",
     "output_path",
     "epicoms_status",
@@ -667,6 +668,7 @@ class PipelineEngine:
             )
 
             invoices: list[str] | None = None
+            pos: list[str] | None = None
             last_exc: Exception | None = None
             ocr_err_type = "Technical"
             ocr_err_code = "AZURE_TRANSIENT_ERROR"
@@ -716,7 +718,8 @@ class PipelineEngine:
                         deployment,
                         max_pdf_mb=self.max_pdf_mb,
                     )
-                    invoices = clean_invoice_numbers(extracted.invoice_numbers)
+                    invoices = extracted.invoice_numbers
+                    pos = extracted.po_numbers
                     last_exc = None
                     break
                 except InvalidDocumentError as exc:
@@ -767,21 +770,22 @@ class PipelineEngine:
                 return False
 
             invoices = invoices or []
+            pos = pos or []
             self._record_step(
                 job_id,
                 step="EXTRACTION_LOGGED",
                 step_status="completed",
-                message=f"Extracted invoice number(s): {invoices or 'NONE'} ({ocr_ms} ms)",
-                job_updates={"invoice_numbers": invoices, "ocr_duration_ms": ocr_ms},
-                metadata={"invoice_numbers": invoices},
+                message=f"Extracted PO number(s): {pos or 'NONE'}; invoice number(s): {invoices or 'NONE'} ({ocr_ms} ms)",
+                job_updates={"po_numbers": pos, "invoice_numbers": invoices, "ocr_duration_ms": ocr_ms},
+                metadata={"po_numbers": pos, "invoice_numbers": invoices},
                 duration_ms=ocr_ms,
             )
 
-            new_name = build_bl_filename(invoices, prefix=self.filename_prefix, suffix=".pdf")
+            new_name = build_po_filename(pos, prefix=self.filename_prefix, suffix=".pdf")
             if not new_name:
-                # Data exception: no invoice printed -> human in loop, do not blindly retry
+                # Data exception: no PO printed -> human in loop, do not blindly retry
                 self._route_to_fail(
-                    job_id, source_rel_path, error_type="Data", error_code="OCR_NO_INVOICE", reason="No invoice number found"
+                    job_id, source_rel_path, error_type="Data", error_code="OCR_NO_PO", reason="No PO number found"
                 )
                 return False
 
@@ -789,8 +793,8 @@ class PipelineEngine:
                 job_id,
                 step="VALIDATION_SUCCESS",
                 step_status="completed",
-                message=f"Validated invoice number(s) -> target filename '{new_name}'",
-                metadata={"invoice_numbers": invoices, "target_filename": new_name},
+                message=f"Validated PO number(s) -> target filename '{new_name}'",
+                metadata={"po_numbers": pos, "invoice_numbers": invoices, "target_filename": new_name},
             )
             start_from = "RENAME"
 
@@ -920,7 +924,7 @@ class PipelineEngine:
         job = self.store.get_job(job_id)
         if not job:
             return False
-        new_name = build_bl_filename(job["invoice_numbers"], prefix=self.filename_prefix, suffix=".pdf")
+        new_name = build_po_filename(job.get("po_numbers", []), prefix=self.filename_prefix, suffix=".pdf")
         if not new_name:
             src_rel = job.get("output_path") or job["source_path"]
             self._route_to_fail(
@@ -1328,6 +1332,7 @@ class PipelineEngine:
         job_id: str,
         action: str,
         invoice_numbers: list[str] | None = None,
+        po_numbers: list[str] | None = None,
         note: str = "",
         proceed_to_epicoms: bool = True,
         force_overwrite: bool = False,
@@ -1340,23 +1345,50 @@ class PipelineEngine:
         existing_policy = "overwrite" if force_overwrite else None
 
         if action_norm == "override_invoice":
-            cleaned_invoices = clean_invoice_numbers(invoice_numbers or [])
-            if not cleaned_invoices or not build_bl_filename(cleaned_invoices, prefix=self.filename_prefix):
+            if not invoice_numbers or not any(str(value).strip() for value in invoice_numbers):
                 raise ValueError("override_invoice requires at least one valid invoice number.")
             self._record_step(
                 job_id,
                 step="MANUAL_INTERVENTION",
                 step_status="manual",
-                message=f"Manual invoice override -> {cleaned_invoices}. {note}".strip(),
+                message=f"Manual invoice override -> {invoice_numbers}. {note}".strip(),
                 job_updates={
                     "status": "RUNNING",
-                    "invoice_numbers": cleaned_invoices,
+                    "invoice_numbers": invoice_numbers,
                     "manual_override": 1,
                     "error_type": "",
                     "error_code": "",
                     "error_message": "",
                 },
-                metadata={"action": action_norm, "invoice_numbers": cleaned_invoices, "force_overwrite": force_overwrite, "note": note},
+                metadata={"action": action_norm, "invoice_numbers": invoice_numbers, "force_overwrite": force_overwrite, "note": note},
+            )
+            if self._rename_to_success(job_id):
+                if proceed_to_epicoms:
+                    self._inject_to_epicoms_with_retry(
+                        job_id, respect_pause=False, shared_session=None, on_existing_bl=existing_policy
+                    )
+                else:
+                    self.store.update_job(job_id, status="SUCCESS", epicoms_status="SKIPPED")
+                    self._sync_reports(write_failure_report=False)
+            return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
+
+        if action_norm == "override_po":
+            if not po_numbers or not build_po_filename(po_numbers, prefix=self.filename_prefix):
+                raise ValueError("override_po requires at least one valid PO number.")
+            self._record_step(
+                job_id,
+                step="MANUAL_INTERVENTION",
+                step_status="manual",
+                message=f"Manual PO override -> {po_numbers}. {note}".strip(),
+                job_updates={
+                    "status": "RUNNING",
+                    "po_numbers": po_numbers,
+                    "manual_override": 1,
+                    "error_type": "",
+                    "error_code": "",
+                    "error_message": "",
+                },
+                metadata={"action": action_norm, "po_numbers": po_numbers, "force_overwrite": force_overwrite, "note": note},
             )
             if self._prepare_renamed_pdf(job_id):
                 if proceed_to_epicoms:
@@ -1442,7 +1474,7 @@ class PipelineEngine:
             self._sync_reports(write_failure_report=(target_status == "FAIL"))
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
-        raise ValueError(f"Unsupported action '{action}'. Use override_invoice, retry_ocr, retry_epicoms, skip, or mark_failed.")
+        raise ValueError(f"Unsupported action '{action}'. Use override_po, override_invoice, retry_ocr, retry_epicoms, skip, or mark_failed.")
 
     # ---------- Governance Reporting & Live Status ----------
 
@@ -1521,6 +1553,7 @@ class PipelineEngine:
                 "error_code": j["error_code"],
                 "retry_count": j["retry_count"],
                 "invoice_numbers": "; ".join(j["invoice_numbers"]),
+                "po_numbers": "; ".join(j.get("po_numbers", [])),
                 "renamed_file": j["renamed_file"] or "",
                 "output_path": j["output_path"] or "",
                 "epicoms_status": j["epicoms_status"],

@@ -8,9 +8,9 @@
 
 | Step No. | Source (System / File / Header) | Rule / Formula | Target Field / Artifact | Required (Y/N) | Manual Input / Gap |
 |---|---|---|---|---|---|
-| 1 | Input PDF (`BL Scaning Document\*.pdf`) | Base64-encode PDF and send all pages via Azure OpenAI `responses.parse` (`gpt-6.3-astra`) | `InvoiceExtraction.invoice_numbers` | Y | PDFs >20 MB require Files API upgrade (noted in code shortcut) |
-| 2 | PDF body / attachment labels (`INVOICE NO`, `INV NO`, `INV#`, `COMMERCIAL INVOICE NO`) | Extract verbatim commercial invoice number(s); exclude B/L, AWB, FCR, PO, EXP, S/C, L/C, Booking, Container, Seal, Shipping Bill numbers | `invoice_numbers` (`list[str]`) | Y | If no invoice number is printed on the BL, file routes to `fail/` for manual lookup |
-| 3 | `invoice_numbers` | Replace invalid Windows filename chars `[<>:"/\\|?*]` with `_`, collapse whitespace, deduplicate case-insensitively, join with `_`, prefix `BL-`, cap stem at 150 chars, append `.pdf` | Renamed file `pipeline_output/success/BL-<invoice>.pdf` | Y | Duplicate invoice numbers across two PDFs receive ` (2)`, ` (3)` suffix so nothing is overwritten |
+| 1 | Input invoice PDF in SharePoint `Input/` | Base64-encode PDF and send all pages via Azure OpenAI `responses.parse` | `InvoiceExtraction.po_numbers` and `InvoiceExtraction.invoice_numbers` | Y | PDFs >20 MB are rejected by the current inline request limit |
+| 2 | PDF body / labels for purchase order and invoice identifiers | Extract PO number(s) and commercial invoice number(s) into separate fields; never confuse them | `po_numbers` and `invoice_numbers` (`list[str]`) | Y | PO is required for the filename; commercial invoice number is used by the existing ERP record lookup |
+| 3 | `po_numbers` | Replace invalid filename characters with `_`, collapse whitespace, deduplicate case-insensitively, join multiple POs with `_`, prefix `BL-`, cap stem at 150 characters, append `.pdf` | Renamed file `Success/BL-<PO number>.pdf` | Y | Duplicate PO filenames receive ` (2)`, ` (3)` suffixes so nothing is overwritten |
 | 4 | Pipeline execution outcome | `status = "success"` if valid filename built else `"fail"`; `error_type = "Technical"` on exception or `"Data"` if no invoice found | `Reports/pipeline_report.csv` & `Reports/failure_report_<ts>.csv` | Y | Human review required only for rows in `failure_report_*.csv` |
 
 ### Verified Sample Outputs (27 Real Shipping Documents, 2026-12-23)
@@ -54,7 +54,7 @@ Outputs: `Reports/bl_results.json` (nested JSON) and `Reports/bl_results.csv` (U
 | 18 | Container No. / Seal No. | List of verbatim strings (`; `-joined in CSV) | `containers` | N | Empty `[]` for air shipments (AWB) |
 | 19 | No. of Packages / Cartons / Pieces | Verbatim string or `null` | `packages` | N | None |
 | 20 | Gross Weight / Chargeable Weight / Volume | Verbatim values with units or `null` | `gross_weight`, `chargeable_weight`, `volume_cbm` | N | Chargeable weight applies primarily to AWBs |
-| 21 | Commercial Invoice No.(s) | List of verbatim invoice numbers (`; `-joined in CSV) | `invoice_numbers` | Y | Primary key used by `pipeline.py` for file renaming |
-| 22 | PO / Style / Order No.(s) | List of verbatim strings (`; `-joined in CSV) | `po_numbers` | N | None |
+| 21 | Commercial Invoice No.(s) | List of verbatim invoice numbers (`; `-joined in CSV) | `invoice_numbers` | Y | Used for the existing EpicOMS ERP record lookup |
+| 22 | PO / Purchase Order No.(s) | List of verbatim strings (`; `-joined in CSV) | `po_numbers` | Y | Primary key used for filename construction |
 | 23 | EXP / Shipping Bill / S/C / L/C No.(s) | List of verbatim strings (`; `-joined in CSV) | `exp_numbers` | N | Common on Bangladesh garment export docs |
 | 24 | Description of Goods / Marks | Verbatim summary text or `null` | `goods_description` | N | None |

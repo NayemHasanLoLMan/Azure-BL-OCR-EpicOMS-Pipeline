@@ -155,7 +155,8 @@ class ERPPortalSession:
         self.portal_url = (os.environ.get("ERP_PORTAL_URL") or str(self.rpa_cfg.get("portal_url", ""))).strip()
         self.section_url = (os.environ.get("ERP_SECTION_URL") or str(self.rpa_cfg.get("section_url", ""))).strip()
         self.section_page = str(self.rpa_cfg.get("section_page", "")).strip()
-        self.browser_channel = str(self.rpa_cfg.get("browser_channel", "msedge")).strip() or None
+        self.browser_type = str(self.rpa_cfg.get("browser_type", "firefox")).strip().lower() or "firefox"
+        self.browser_channel = str(self.rpa_cfg.get("browser_channel", "")).strip() or None
         self.headless = bool(self.rpa_cfg.get("headless", True)) if headless is None else headless
         self.timeout_ms = int(self.rpa_cfg.get("timeout_ms", 20000))
         self.on_existing_bl = str(self.rpa_cfg.get("on_existing_bl", "fail")).strip().lower()
@@ -311,10 +312,13 @@ class ERPPortalSession:
             from playwright.sync_api import sync_playwright
 
             self._pw = sync_playwright().start()
+            if self.browser_type not in {"chromium", "firefox", "webkit"}:
+                raise ValueError(f"Unsupported Playwright browser_type '{self.browser_type}'. Use firefox, chromium, or webkit.")
+            browser_launcher = getattr(self._pw, self.browser_type)
             launch_kwargs: dict[str, Any] = {"headless": self.headless}
-            if self.browser_channel:
+            if self.browser_type == "chromium" and self.browser_channel:
                 launch_kwargs["channel"] = self.browser_channel
-            self._browser = self._pw.chromium.launch(**launch_kwargs)
+            self._browser = browser_launcher.launch(**launch_kwargs)
             self._context = self._browser.new_context(viewport={"width": 1366, "height": 900})
             self._context.set_default_timeout(self.timeout_ms)
             self._page = self._context.new_page()
@@ -628,7 +632,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--invoice", required=True, help="Invoice number to search in the ERP portal")
     parser.add_argument("--pdf", type=Path, help="Local path to renamed BL PDF (defaults to downloading Success/BL-<invoice>.pdf from SharePoint)")
     parser.add_argument("--on-existing-bl", choices=["fail", "skip", "overwrite"], default=None, help="Policy if Original BL is already uploaded")
-    parser.add_argument("--headed", action="store_true", help="Show Edge browser window during execution")
+    parser.add_argument("--headed", action="store_true", help="Show the configured browser window during execution")
     parser.add_argument("--capture-success", action="store_true", help="Save confirmation screenshot on success")
     args = parser.parse_args(argv)
 
