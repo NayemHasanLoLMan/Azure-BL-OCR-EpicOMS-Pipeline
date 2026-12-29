@@ -29,7 +29,7 @@ PIPELINE_STAGES = [
     {"key": "VALIDATION_SUCCESS", "order": 5, "label": "Validation Passed", "description": "Valid commercial invoice number extracted."},
     {"key": "VALIDATION_FAILED", "order": 5, "label": "Validation Failed", "description": "OCR failed or no invoice number found; routed to fail/."},
     {"key": "RENAMING", "order": 6, "label": "Renaming File", "description": "Renaming PDF to BL-<invoice_number>.pdf."},
-    {"key": "RENAMED", "order": 7, "label": "File Renamed", "description": "Renamed PDF saved to success/ folder."},
+    {"key": "RENAMED", "order": 7, "label": "File Renamed", "description": "Renamed BL-<invoice>.pdf staged for EpicOMS upload (moved to Success/ after full completion)."},
     {"key": "EPICOM_INJECTION_STARTED", "order": 8, "label": "EpicOMS Injecting", "description": "Uploading renamed BL PDF and invoice metadata to EpicOMS."},
     {"key": "RPA_LOGIN", "order": 8, "label": "ERP Portal Login", "description": "RPA bot signing into the ERP portal using service account credentials."},
     {"key": "RPA_NAVIGATE_SECTION", "order": 8, "label": "Navigate ERP Section", "description": "RPA bot opening the BL upload section in the ERP portal."},
@@ -37,9 +37,9 @@ PIPELINE_STAGES = [
     {"key": "RPA_UPLOAD_BL", "order": 8, "label": "Upload BL PDF", "description": "RPA bot attaching the renamed BL PDF to Original BL*."},
     {"key": "RPA_SAVE_BL", "order": 8, "label": "Save BL in ERP", "description": "RPA bot clicking Save and verifying ERP confirmation."},
     {"key": "RPA_RETRYING", "order": 8, "label": "ERP RPA Retrying", "description": "Auto-retrying ERP upload after resetting browser session on transient Technical error."},
-    {"key": "EPICOM_INJECTED", "order": 9, "label": "EpicOMS Injected", "description": "File successfully injected into EpicOMS."},
-    {"key": "EPICOM_SKIPPED", "order": 9, "label": "EpicOMS Skipped", "description": "Skipped upload because Original BL was already uploaded on ERP."},
-    {"key": "EPICOM_FAILED", "order": 9, "label": "EpicOMS Failed", "description": "EpicOMS injection failed; eligible for manual retry."},
+    {"key": "EPICOM_INJECTED", "order": 9, "label": "EpicOMS Injected", "description": "Full process succeeded: saved in EpicOMS, finalized in SharePoint Success/, and original archived."},
+    {"key": "EPICOM_SKIPPED", "order": 9, "label": "EpicOMS Skipped", "description": "Skipped upload because Original BL was already uploaded on ERP; routed out of Input/."},
+    {"key": "EPICOM_FAILED", "order": 9, "label": "EpicOMS Failed", "description": "EpicOMS injection failed; PDF routed to SharePoint Fail/ with failure logs and screenshot."},
     {"key": "MANUAL_INTERVENTION", "order": 10, "label": "Manual Intervention", "description": "Operator overrode invoice, retried a step, or skipped job."},
 ]
 

@@ -146,6 +146,14 @@ class PipelineStore:
             ).fetchone()
             return row is not None
 
+    def has_active_source(self, source_path: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM jobs WHERE source_path = ? AND status IN ('QUEUED', 'RUNNING', 'PAUSED') LIMIT 1",
+                (source_path,),
+            ).fetchone()
+            return row is not None
+
     def create_job(self, source_file: str, source_path: str, fingerprint: str) -> dict[str, Any]:
         now = utc_now()
         job_id = uuid.uuid4().hex[:12]

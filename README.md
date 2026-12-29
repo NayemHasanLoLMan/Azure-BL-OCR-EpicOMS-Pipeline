@@ -20,12 +20,12 @@ Production-ready automation following the EPIC Group RPA Governance Standard: co
 
 ## SharePoint Folder Layout (`SHAREPOINT_BASE_FOLDER` via Graph API)
 - `Input/` — Drop incoming BL PDFs here to trigger processing.
-- `Archive/` — Original incoming PDFs moved here once renamed into `Success/`.
-- `Success/` — Renamed `BL-<invoice_number>.pdf` files uploaded to OCSF.
-- `Fail/` — PDFs requiring manual intervention (missing invoice, corrupt PDF, etc.).
-- `Output/` — Live `pipeline_report.csv`, daily `failure_report_YYYYMMDD.csv`, and `bl_results.*`.
+- `Archive/` — Original incoming PDFs moved here only after the full process (OCR + rename + OCSF upload) succeeds.
+- `Success/` — Renamed `BL-<invoice_number>.pdf` files that completed OCR, renaming, and OCSF ERP upload/save.
+- `Fail/` — PDFs that failed at any stage (download, OCR, missing invoice, rename, or ERP upload) for manual intervention/retry.
+- `Output/` — Live `pipeline_report.csv` and daily `failure_report_YYYYMMDD.csv`.
 - `MonthlyReport/` — Auto-updated `Monthly_Performance_Report.csv`.
-- `Logs/rpa_screenshots/` — ERP RPA evidence screenshots uploaded to SharePoint (local rotating `Logs/backend_pipeline.log` and SQLite `Logs/pipeline_state.db` stay local).
+- `Logs/` — Synced `backend_pipeline.log`, `pipeline_logs.csv`, `failure_logs_YYYYMMDD.csv`, and `Logs/rpa_screenshots/` evidence PNGs (SQLite `Logs/pipeline_state.db` stays local).
 
 ## Setup
 ```powershell

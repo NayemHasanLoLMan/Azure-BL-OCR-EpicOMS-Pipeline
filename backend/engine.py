@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import logging
 import os
 import queue
@@ -58,6 +59,7 @@ PIPELINE_REPORT_FIELDS = [
 ]
 
 MONTHLY_FIELDS = ["Month", "Total runs", "Successful", "Failed", "Hours saved", "Remarks"]
+LOG_CSV_FIELDS = ["created_at", "job_id", "source_file", "step", "level", "message", "details"]
 
 
 class PipelineEngine:
@@ -320,8 +322,7 @@ class PipelineEngine:
         recovered = 0
         for job in self.store.list_incomplete_jobs():
             job_id = job["job_id"]
-            output_path = job.get("output_path")
-            if job.get("renamed_file") and output_path and self.sp.file_exists(output_path):
+            if job.get("renamed_file") and job.get("invoice_numbers"):
                 self._enqueue_rpa(job_id)
             else:
                 self._enqueue_ocr(job_id, "OCR")
@@ -427,7 +428,7 @@ class PipelineEngine:
 
                 if not include_existing and fp in self._seen_on_start:
                     continue
-                if self.store.has_fingerprint(fp):
+                if self.store.has_fingerprint(fp) or self.store.has_active_source(item["path"]):
                     self._pending_files.pop(item_id, None)
                     continue
 
@@ -638,11 +639,25 @@ class PipelineEngine:
         if not job:
             return False
 
+        pdf_bytes: bytes | None = None
         if start_from == "OCR":
             if not self._wait_if_paused(job_id, respect_pause):
                 return False
 
-            source_rel_path = self._resolve_existing_pdf(job)
+            try:
+                source_rel_path = self._resolve_existing_pdf(job)
+            except Exception as exc:
+                err_code = getattr(exc, "error_code", "SHAREPOINT_NOT_FOUND")
+                self._route_to_fail(
+                    job_id,
+                    job.get("output_path") or job["source_path"],
+                    error_type="Technical",
+                    error_code=err_code,
+                    reason=str(exc),
+                    step="OCR_STARTED",
+                )
+                return False
+
             self._record_step(
                 job_id,
                 step="OCR_STARTED",
@@ -662,23 +677,16 @@ class PipelineEngine:
             except Exception as exc:
                 ocr_ms = int((time.monotonic() - ocr_t0) * 1000)
                 err_code = getattr(exc, "error_code", "SHAREPOINT_DOWNLOAD_FAILED")
-                self._record_step(
+                self._route_to_fail(
                     job_id,
+                    source_rel_path,
+                    error_type="Technical",
+                    error_code=err_code,
+                    reason=f"SharePoint download failed: {exc}",
                     step="EXTRACTION_LOGGED",
-                    step_status="failed",
-                    message=f"SharePoint download failed ({err_code}): {exc}",
-                    level="ERROR",
-                    job_updates={
-                        "status": "FAIL",
-                        "error_type": "Technical",
-                        "error_code": err_code,
-                        "error_message": str(exc),
-                        "ocr_duration_ms": ocr_ms,
-                    },
-                    metadata={"error_type": "Technical", "error_code": err_code},
                     duration_ms=ocr_ms,
+                    ocr_duration_ms=ocr_ms,
                 )
-                self._sync_reports(write_failure_report=True)
                 return False
 
             for attempt in range(1, self.ocr_max_attempts + 1):
@@ -789,7 +797,7 @@ class PipelineEngine:
         if start_from == "RENAME":
             if not self._wait_if_paused(job_id, respect_pause):
                 return False
-            return self._rename_to_success(job_id)
+            return self._prepare_renamed_pdf(job_id, pdf_bytes=pdf_bytes)
 
         return True
 
@@ -797,6 +805,23 @@ class PipelineEngine:
     def _parent_folder(rel_path: str) -> str:
         norm = normalize_rel_path(rel_path)
         return "/".join(norm.split("/")[:-1])
+
+    def _staged_pdf_path(self, job_id: str, file_name: str) -> Path:
+        return self.work_dir / job_id / file_name
+
+    def _cleanup_staged(self, job_id: str) -> None:
+        staged_dir = self.work_dir / job_id
+        if not staged_dir.exists():
+            return
+        for child in staged_dir.iterdir():
+            try:
+                child.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            staged_dir.rmdir()
+        except OSError:
+            pass
 
     def _resolve_existing_pdf(self, job: dict[str, Any]) -> str:
         candidates = [job["source_path"]]
@@ -812,6 +837,32 @@ class PipelineEngine:
             f"PDF no longer found in SharePoint for job {job['job_id']}: {self.sp.display_path(job['source_path'])}"
         )
 
+    def _move_to_fail(self, source_rel_path: str) -> tuple[str, str]:
+        dest_rel = normalize_rel_path(source_rel_path)
+        if not dest_rel:
+            return dest_rel, ""
+        src_parent = self._parent_folder(dest_rel).lower()
+        if src_parent == self.fail_folder.lower():
+            return dest_rel, ""
+        src_name = dest_rel.split("/")[-1]
+        try:
+            with self._fs_lock:
+                if not self.sp.file_exists(dest_rel):
+                    return dest_rel, ""
+                target_rel = self.sp.unique_remote_path(self.fail_folder, src_name)
+                target_name = target_rel.split("/")[-1]
+                # Always move out of Success/ on failure; move out of Input/ when move_files is enabled
+                if self.move_files or src_parent == self.success_folder.lower():
+                    moved = self.sp.move_item(dest_rel, self.fail_folder, new_name=target_name)
+                    return moved["path"], ""
+                data = self.sp.download_bytes(dest_rel)
+                uploaded = self.sp.upload_bytes(target_rel, data, content_type="application/pdf")
+                return uploaded["path"], ""
+        except SharePointPermissionError as exc:
+            return dest_rel, f" (SharePoint write pending: {exc})"
+        except Exception as exc:
+            return dest_rel, f" (Could not move to Fail/: {exc})"
+
     def _route_to_fail(
         self,
         job_id: str,
@@ -819,94 +870,147 @@ class PipelineEngine:
         error_type: str,
         reason: str,
         error_code: str = "",
+        *,
+        step: str = "VALIDATION_FAILED",
+        epicoms_status: str = "SKIPPED",
+        duration_ms: int | None = None,
+        ocr_duration_ms: int | None = None,
+        rpa_duration_ms: int | None = None,
+        screenshot_path: str | None = None,
+        extra_metadata: dict[str, Any] | None = None,
     ) -> None:
-        dest_rel = source_rel_path
-        src_name = normalize_rel_path(source_rel_path).split("/")[-1]
-        already_in_fail = self._parent_folder(source_rel_path).lower() == self.fail_folder.lower()
-        write_warning = ""
-        if not already_in_fail:
-            try:
-                with self._fs_lock:
-                    dest_rel = self.sp.unique_remote_path(self.fail_folder, src_name)
-                    target_name = dest_rel.split("/")[-1]
-                    if self.move_files:
-                        moved = self.sp.move_item(source_rel_path, self.fail_folder, new_name=target_name)
-                        dest_rel = moved["path"]
-                    else:
-                        data = self.sp.download_bytes(source_rel_path)
-                        uploaded = self.sp.upload_bytes(dest_rel, data, content_type="application/pdf")
-                        dest_rel = uploaded["path"]
-            except SharePointPermissionError as exc:
-                dest_rel = source_rel_path
-                write_warning = f" (SharePoint write pending: {exc})"
-            except Exception as exc:
-                dest_rel = source_rel_path
-                write_warning = f" (Could not move to Fail/: {exc})"
+        self._cleanup_staged(job_id)
+        dest_rel, write_warning = self._move_to_fail(source_rel_path)
+        updates: dict[str, Any] = {
+            "status": "FAIL",
+            "output_path": dest_rel,
+            "epicoms_status": epicoms_status,
+            "error_type": error_type,
+            "error_code": error_code,
+            "error_message": f"{reason}{write_warning}",
+        }
+        if ocr_duration_ms is not None:
+            updates["ocr_duration_ms"] = ocr_duration_ms
+        if rpa_duration_ms is not None:
+            updates["rpa_duration_ms"] = rpa_duration_ms
+        if screenshot_path is not None:
+            updates["screenshot_path"] = screenshot_path
 
         self._record_step(
             job_id,
-            step="VALIDATION_FAILED",
+            step=step,
             step_status="failed",
-            message=f"Routed to Fail/ ({error_type}/{error_code}): {reason}{write_warning}",
+            message=f"Failed at {step} -> routed to Fail/ ({error_type}/{error_code}): {reason}{write_warning}",
             level="WARNING" if error_type == "Data" else "ERROR",
-            job_updates={
-                "status": "FAIL",
-                "output_path": dest_rel,
-                "epicoms_status": "SKIPPED",
-                "error_type": error_type,
-                "error_code": error_code,
-                "error_message": f"{reason}{write_warning}",
-            },
+            job_updates=updates,
             metadata={
                 "error_type": error_type,
                 "error_code": error_code,
-                "fail_path": self.sp.display_path(dest_rel),
+                "fail_path": self.sp.display_path(dest_rel) if dest_rel else "",
                 "reason": reason,
+                "screenshot_path": screenshot_path,
+                **(extra_metadata or {}),
             },
+            duration_ms=duration_ms,
         )
         self._sync_reports(write_failure_report=True)
 
-    def _rename_to_success(self, job_id: str) -> bool:
+    def _prepare_renamed_pdf(self, job_id: str, pdf_bytes: bytes | None = None) -> bool:
+        """Stage BL-<invoice>.pdf locally for ERP upload; SharePoint Success/ is written only after full process success."""
         job = self.store.get_job(job_id)
         if not job:
             return False
         new_name = build_bl_filename(job["invoice_numbers"], prefix=self.filename_prefix, suffix=".pdf")
         if not new_name:
-            self._record_step(
+            src_rel = job.get("output_path") or job["source_path"]
+            self._route_to_fail(
                 job_id,
+                src_rel,
+                error_type="Data",
+                error_code="OCR_NO_INVOICE",
+                reason="Cannot rename: no valid invoice number after sanitization",
                 step="VALIDATION_FAILED",
-                step_status="failed",
-                message="Cannot rename: no valid invoice number after sanitization",
-                level="WARNING",
-                job_updates={"status": "FAIL", "error_type": "Data", "error_message": "Invalid invoice number"},
             )
-            self._sync_reports(write_failure_report=True)
             return False
 
         self._record_step(
             job_id,
             step="RENAMING",
             step_status="running",
-            message=f"Renaming '{job['source_file']}' to '{new_name}' in SharePoint",
+            message=f"Preparing renamed PDF '{new_name}' from '{job['source_file']}'",
             job_updates={"status": "RUNNING"},
             metadata={"target_filename": new_name},
         )
         t0 = time.monotonic()
+        source_rel = job.get("output_path") or job["source_path"]
+        try:
+            if pdf_bytes is None:
+                source_rel = self._resolve_existing_pdf(job)
+                pdf_bytes = self.sp.download_bytes(source_rel)
+            staged_path = self._staged_pdf_path(job_id, new_name)
+            staged_path.parent.mkdir(parents=True, exist_ok=True)
+            staged_path.write_bytes(pdf_bytes)
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            self._record_step(
+                job_id,
+                step="RENAMED",
+                step_status="completed",
+                message=f"Prepared '{new_name}' for EpicOMS upload (pending full completion before moving to Success/)",
+                job_updates={
+                    "renamed_file": new_name,
+                    "error_type": "",
+                    "error_code": "",
+                    "error_message": "",
+                },
+                metadata={"renamed_file": new_name},
+                duration_ms=duration_ms,
+            )
+            return True
+        except Exception as exc:
+            duration_ms = int((time.monotonic() - t0) * 1000)
+            err_code = getattr(exc, "error_code", "SHAREPOINT_RENAME_FAILED")
+            self._route_to_fail(
+                job_id,
+                source_rel,
+                error_type="Technical",
+                error_code=err_code,
+                reason=f"Rename preparation failed: {exc}",
+                step="RENAMING",
+                duration_ms=duration_ms,
+            )
+            return False
+
+    def _finalize_to_success(self, job_id: str, staged_path: Path | None = None) -> tuple[str, str, str | None]:
+        """Move renamed BL-<invoice>.pdf into SharePoint Success/ and archive the original after full process success."""
+        job = self.store.get_job(job_id)
+        if not job:
+            raise KeyError(f"Job not found: {job_id}")
+        target_name = job.get("renamed_file") or build_bl_filename(
+            job["invoice_numbers"], prefix=self.filename_prefix, suffix=".pdf"
+        )
+        if not target_name:
+            raise ValueError("Cannot finalize to Success/: missing valid renamed filename.")
+
+        source_rel: str | None = None
         try:
             source_rel = self._resolve_existing_pdf(job)
-            src_name = source_rel.split("/")[-1]
-            src_parent = self._parent_folder(source_rel).lower()
-            old_fail_rel = normalize_rel_path(job["output_path"]) if job.get("output_path") else None
-            archived_rel: str | None = None
+        except FileNotFoundError:
+            if not (staged_path and staged_path.is_file()):
+                raise
 
-            raw_bytes = self.sp.download_bytes(source_rel)
-            with self._fs_lock:
-                dest_rel = self.sp.unique_remote_path(self.success_folder, new_name)
-                uploaded = self.sp.upload_bytes(dest_rel, raw_bytes, content_type="application/pdf")
-                dest_rel = uploaded["path"]
-                dest_name = uploaded["name"]
+        raw_bytes = staged_path.read_bytes() if (staged_path and staged_path.is_file()) else self.sp.download_bytes(source_rel)  # type: ignore[arg-type]
+        old_fail_rel = normalize_rel_path(job["output_path"]) if job.get("output_path") else None
+        archived_rel: str | None = None
 
-                # Archive original PDF out of Input/ (or Fail/ on manual rescue) so originals are never lost
+        with self._fs_lock:
+            dest_rel = self.sp.unique_remote_path(self.success_folder, target_name)
+            uploaded = self.sp.upload_bytes(dest_rel, raw_bytes, content_type="application/pdf")
+            dest_rel = uploaded["path"]
+            dest_name = uploaded["name"]
+
+            if source_rel:
+                src_name = source_rel.split("/")[-1]
+                src_parent = self._parent_folder(source_rel).lower()
                 is_from_fail = src_parent == self.fail_folder.lower()
                 is_from_watch = src_parent == self.watch_folder.lower()
                 if (self.move_files and is_from_watch) or is_from_fail:
@@ -914,56 +1018,15 @@ class PipelineEngine:
                     moved = self.sp.move_item(source_rel, self.archive_folder, new_name=arch_candidate.split("/")[-1])
                     archived_rel = moved["path"]
 
-                if (
-                    old_fail_rel
-                    and self._parent_folder(old_fail_rel).lower() == self.fail_folder.lower()
-                    and old_fail_rel.lower() != dest_rel.lower()
-                    and old_fail_rel.lower() != source_rel.lower()
-                ):
-                    self.sp.delete_item(old_fail_rel)
+            if (
+                old_fail_rel
+                and self._parent_folder(old_fail_rel).lower() == self.fail_folder.lower()
+                and old_fail_rel.lower() != dest_rel.lower()
+                and (not source_rel or old_fail_rel.lower() != source_rel.lower())
+            ):
+                self.sp.delete_item(old_fail_rel)
 
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            self._record_step(
-                job_id,
-                step="RENAMED",
-                step_status="completed",
-                message=f"Renamed & saved to Success/{dest_name}"
-                + (f" (archived original to Archive/{archived_rel.split('/')[-1]})" if archived_rel else ""),
-                job_updates={
-                    "renamed_file": dest_name,
-                    "output_path": dest_rel,
-                    "error_type": "",
-                    "error_code": "",
-                    "error_message": "",
-                },
-                metadata={
-                    "renamed_file": dest_name,
-                    "output_path": self.sp.display_path(dest_rel),
-                    "archived_path": self.sp.display_path(archived_rel) if archived_rel else None,
-                },
-                duration_ms=duration_ms,
-            )
-            return True
-        except Exception as exc:
-            duration_ms = int((time.monotonic() - t0) * 1000)
-            err_code = getattr(exc, "error_code", "SHAREPOINT_RENAME_FAILED")
-            self._record_step(
-                job_id,
-                step="RENAMING",
-                step_status="failed",
-                message=f"Rename failed ({err_code}): {exc}",
-                level="ERROR",
-                job_updates={
-                    "status": "FAIL",
-                    "error_type": "Technical",
-                    "error_code": err_code,
-                    "error_message": str(exc),
-                },
-                metadata={"error_code": err_code},
-                duration_ms=duration_ms,
-            )
-            self._sync_reports(write_failure_report=True)
-            return False
+        return dest_name, dest_rel, archived_rel
 
     # ---------- Stage 4: EpicOMS / ERP RPA Injection (with Smart Retries & Auth Circuit Breaker) ----------
 
@@ -977,13 +1040,27 @@ class PipelineEngine:
         if not self._wait_if_paused(job_id, respect_pause):
             return
         job = self.store.get_job(job_id)
-        if not job or not job.get("output_path"):
+        if not job:
             return
 
-        remote_rel_path = normalize_rel_path(str(job["output_path"]))
-        file_name = job.get("renamed_file") or remote_rel_path.split("/")[-1]
+        file_name = job.get("renamed_file") or build_bl_filename(
+            job["invoice_numbers"], prefix=self.filename_prefix, suffix=".pdf"
+        )
+        if not file_name:
+            self._route_to_fail(
+                job_id,
+                job.get("output_path") or job["source_path"],
+                error_type="Data",
+                error_code="OCR_NO_INVOICE",
+                reason="Cannot inject into EpicOMS: missing valid invoice number",
+                step="EPICOM_FAILED",
+                epicoms_status="FAILED",
+            )
+            return
+
         mode = self._epicoms_mode()
         max_attempts = self.rpa_max_attempts if mode in {"rpa", "http"} else 1
+        staged_path = self._staged_pdf_path(job_id, file_name)
 
         self._record_step(
             job_id,
@@ -1000,134 +1077,190 @@ class PipelineEngine:
         ref: str | None = None
         result_status = "uploaded"
 
-        for attempt in range(1, max_attempts + 1):
-            if not self._wait_if_paused(job_id, respect_pause):
-                return
-            if attempt > 1:
-                self._record_step(
-                    job_id,
-                    step="RPA_RETRYING",
-                    step_status="running",
-                    message=f"Retrying EpicOMS {mode.upper()} injection for '{file_name}' (attempt {attempt}/{max_attempts})",
-                    level="WARNING",
-                    metadata={"mode": mode, "attempt": attempt, "max_attempts": max_attempts},
-                )
-            try:
-                ref, last_shot, result_status = self._execute_epicoms_once(
-                    job_id, job, remote_rel_path, file_name, mode, shared_session, on_existing_bl=on_existing_bl
-                )
-                last_exc = None
-                break
-            except Exception as exc:
-                last_exc = exc
-                last_shot = getattr(exc, "screenshot_path", last_shot)
-                retryable = getattr(exc, "retryable", not isinstance(exc, ValueError))
+        try:
+            # Ensure local staged renamed PDF exists (covers crash recovery and manual retry_epicoms from Fail/)
+            if not staged_path.is_file():
+                existing_rel = self._resolve_existing_pdf(job)
+                self.sp.download_to_file(existing_rel, staged_path)
 
-                # Auth circuit breaker: never hammer ERP login with bad credentials and lock out the account
-                if isinstance(exc, LoginRejectedError):
+            for attempt in range(1, max_attempts + 1):
+                if not self._wait_if_paused(job_id, respect_pause):
+                    return
+                if attempt > 1:
+                    self._record_step(
+                        job_id,
+                        step="RPA_RETRYING",
+                        step_status="running",
+                        message=f"Retrying EpicOMS {mode.upper()} injection for '{file_name}' (attempt {attempt}/{max_attempts})",
+                        level="WARNING",
+                        metadata={"mode": mode, "attempt": attempt, "max_attempts": max_attempts},
+                    )
+                try:
+                    ref, last_shot, result_status = self._execute_epicoms_once(
+                        job_id, job, staged_path, file_name, mode, shared_session, on_existing_bl=on_existing_bl
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    last_shot = getattr(exc, "screenshot_path", last_shot)
+                    retryable = getattr(exc, "retryable", not isinstance(exc, ValueError))
+
+                    # Auth circuit breaker: never hammer ERP login with bad credentials and lock out the account
+                    if isinstance(exc, LoginRejectedError):
+                        if shared_session is not None:
+                            shared_session.close()
+                        if self.pause_on_auth_failure and self.state == "RUNNING":
+                            self.pause("Auto-paused pipeline: ERP login rejected (auth circuit breaker).")
+                        break
+
+                    if not retryable or attempt >= max_attempts:
+                        break
+
+                    # Transient technical error: reset RPA browser session and back off before retrying
+                    self.store.increment_retry(job_id)
                     if shared_session is not None:
                         shared_session.close()
-                    if self.pause_on_auth_failure and self.state == "RUNNING":
-                        self.pause("Auto-paused pipeline: ERP login rejected (auth circuit breaker).")
-                    break
-
-                if not retryable or attempt >= max_attempts:
-                    break
-
-                # Transient technical error: reset RPA browser session and back off before retrying
-                self.store.increment_retry(job_id)
-                if shared_session is not None:
-                    shared_session.close()
-                wait_s = self.backoff_base_seconds * (2 ** (attempt - 1))
-                self._emit(
-                    "step_update",
-                    "RPA_RETRYING",
-                    f"EpicOMS {mode.upper()} attempt {attempt} failed ({exc}); backing off {wait_s:.1f}s",
-                    level="WARNING",
-                    job=self.store.get_job(job_id),
-                    details={
-                        "attempt": attempt,
-                        "backoff_seconds": wait_s,
-                        "error_code": getattr(exc, "error_code", "ERP_RPA_ERROR"),
-                        "screenshot_path": last_shot,
-                    },
-                )
-                if not self._sleep_interruptible(wait_s):
-                    return
+                    wait_s = self.backoff_base_seconds * (2 ** (attempt - 1))
+                    self._emit(
+                        "step_update",
+                        "RPA_RETRYING",
+                        f"EpicOMS {mode.upper()} attempt {attempt} failed ({exc}); backing off {wait_s:.1f}s",
+                        level="WARNING",
+                        job=self.store.get_job(job_id),
+                        details={
+                            "attempt": attempt,
+                            "backoff_seconds": wait_s,
+                            "error_code": getattr(exc, "error_code", "ERP_RPA_ERROR"),
+                            "screenshot_path": last_shot,
+                        },
+                    )
+                    if not self._sleep_interruptible(wait_s):
+                        return
+        except Exception as exc:
+            last_exc = exc
 
         rpa_ms = int((time.monotonic() - t0) * 1000)
-        if last_exc is None and ref is not None:
-            if result_status == "skipped_already_uploaded":
+        try:
+            if last_exc is None and ref is not None:
+                if result_status == "skipped_already_uploaded":
+                    existing_rel = job.get("output_path") or job["source_path"]
+                    dest_rel, write_warning = self._move_to_fail(existing_rel)
+                    self._record_step(
+                        job_id,
+                        step="EPICOM_SKIPPED",
+                        step_status="completed",
+                        message=f"Skipped '{file_name}': Original BL already uploaded on ERP ({ref}); routed to Fail/{write_warning}",
+                        level="WARNING",
+                        job_updates={
+                            "status": "SKIPPED",
+                            "output_path": dest_rel,
+                            "epicoms_status": "SKIPPED",
+                            "epicoms_reference": ref,
+                            "rpa_duration_ms": rpa_ms,
+                            "screenshot_path": last_shot,
+                            "error_type": "Data",
+                            "error_code": "ERP_BL_ALREADY_UPLOADED",
+                            "error_message": f"Original BL already uploaded on ERP; skipped per policy.{write_warning}",
+                        },
+                        metadata={
+                            "mode": mode,
+                            "epicoms_reference": ref,
+                            "fail_path": self.sp.display_path(dest_rel) if dest_rel else "",
+                            "screenshot_path": last_shot,
+                        },
+                        duration_ms=rpa_ms,
+                    )
+                    self._sync_reports(write_failure_report=False)
+                    return
+
+                # Full process succeeded (OCR + rename + ERP upload & save) -> finalize in SharePoint Success/ & Archive/
+                try:
+                    dest_name, dest_rel, archived_rel = self._finalize_to_success(job_id, staged_path=staged_path)
+                except Exception as exc:
+                    err_code = getattr(exc, "error_code", "SHAREPOINT_SUCCESS_UPLOAD_FAILED")
+                    self._record_step(
+                        job_id,
+                        step="EPICOM_FAILED",
+                        step_status="failed",
+                        message=f"ERP upload succeeded (ref={ref}) but finalizing to SharePoint Success/ failed ({err_code}): {exc}",
+                        level="ERROR",
+                        job_updates={
+                            "status": "FAIL",
+                            "epicoms_status": "INJECTED",
+                            "epicoms_reference": ref,
+                            "rpa_duration_ms": rpa_ms,
+                            "screenshot_path": last_shot,
+                            "error_type": "Technical",
+                            "error_code": err_code,
+                            "error_message": f"ERP upload succeeded (ref={ref}) but SharePoint Success/ upload failed: {exc}",
+                        },
+                        metadata={"mode": mode, "epicoms_reference": ref, "error_code": err_code, "screenshot_path": last_shot},
+                        duration_ms=rpa_ms,
+                    )
+                    self._sync_reports(write_failure_report=True)
+                    return
+
                 self._record_step(
                     job_id,
-                    step="EPICOM_SKIPPED",
+                    step="EPICOM_INJECTED",
                     step_status="completed",
-                    message=f"Skipped '{file_name}': Original BL already uploaded on ERP ({ref})",
-                    level="WARNING",
+                    message=(
+                        f"Full process succeeded: injected '{dest_name}' into EpicOMS (ref={ref}, mode={mode}) "
+                        f"and saved to Success/{dest_name}"
+                        + (f" (archived original to Archive/{archived_rel.split('/')[-1]})" if archived_rel else "")
+                    ),
                     job_updates={
-                        "status": "SKIPPED",
-                        "epicoms_status": "SKIPPED",
+                        "status": "SUCCESS",
+                        "renamed_file": dest_name,
+                        "output_path": dest_rel,
+                        "epicoms_status": "INJECTED",
                         "epicoms_reference": ref,
                         "rpa_duration_ms": rpa_ms,
                         "screenshot_path": last_shot,
-                        "error_type": "Data",
-                        "error_code": "ERP_BL_ALREADY_UPLOADED",
-                        "error_message": "Original BL already uploaded on ERP; skipped per policy.",
+                        "error_type": "",
+                        "error_code": "",
+                        "error_message": "",
                     },
-                    metadata={"mode": mode, "epicoms_reference": ref, "screenshot_path": last_shot},
+                    metadata={
+                        "mode": mode,
+                        "epicoms_reference": ref,
+                        "renamed_file": dest_name,
+                        "output_path": self.sp.display_path(dest_rel),
+                        "archived_path": self.sp.display_path(archived_rel) if archived_rel else None,
+                        "screenshot_path": last_shot,
+                    },
                     duration_ms=rpa_ms,
                 )
                 self._sync_reports(write_failure_report=False)
                 return
 
-            self._record_step(
+            err_type = getattr(last_exc, "error_type", "Technical")
+            err_code = getattr(last_exc, "error_code", "ERP_RPA_ERROR")
+            failed_step = getattr(last_exc, "step", "EPICOM_FAILED")
+            existing_rel = job.get("output_path") or job["source_path"]
+            reason = f"[{failed_step}] {last_exc}" if failed_step != "EPICOM_FAILED" else str(last_exc)
+            self._route_to_fail(
                 job_id,
-                step="EPICOM_INJECTED",
-                step_status="completed",
-                message=f"Injected '{file_name}' into EpicOMS (ref={ref}, mode={mode})",
-                job_updates={
-                    "status": "SUCCESS",
-                    "epicoms_status": "INJECTED",
-                    "epicoms_reference": ref,
-                    "rpa_duration_ms": rpa_ms,
-                    "screenshot_path": last_shot,
-                    "error_type": "",
-                    "error_code": "",
-                    "error_message": "",
-                },
-                metadata={"mode": mode, "epicoms_reference": ref, "screenshot_path": last_shot},
+                existing_rel,
+                error_type=err_type,
+                error_code=err_code,
+                reason=reason,
+                step="EPICOM_FAILED",
+                epicoms_status="FAILED",
                 duration_ms=rpa_ms,
+                rpa_duration_ms=rpa_ms,
+                screenshot_path=last_shot,
+                extra_metadata={"mode": mode, "failed_step": failed_step},
             )
-            self._sync_reports(write_failure_report=False)
-            return
-
-        err_type = getattr(last_exc, "error_type", "Technical")
-        err_code = getattr(last_exc, "error_code", "ERP_RPA_ERROR")
-        self._record_step(
-            job_id,
-            step="EPICOM_FAILED",
-            step_status="failed",
-            message=f"EpicOMS injection failed ({err_type}/{err_code}): {last_exc}",
-            level="WARNING" if err_type == "Data" else "ERROR",
-            job_updates={
-                "status": "FAIL",
-                "epicoms_status": "FAILED",
-                "error_type": err_type,
-                "error_code": err_code,
-                "error_message": str(last_exc),
-                "rpa_duration_ms": rpa_ms,
-                "screenshot_path": last_shot,
-            },
-            metadata={"mode": mode, "error_type": err_type, "error_code": err_code, "screenshot_path": last_shot},
-            duration_ms=rpa_ms,
-        )
-        self._sync_reports(write_failure_report=True)
+        finally:
+            self._cleanup_staged(job_id)
 
     def _execute_epicoms_once(
         self,
         job_id: str,
         job: dict[str, Any],
-        remote_rel_path: str,
+        staged_path: Path,
         file_name: str,
         mode: str,
         shared_session: ERPPortalSession | None,
@@ -1146,31 +1279,20 @@ class PipelineEngine:
                     metadata={"mode": "rpa", **meta},
                 )
 
-            # Playwright file upload requires a local file path; stage from SharePoint and delete right after upload
-            staged_dir = self.work_dir / job_id
-            staged_path = staged_dir / file_name
-            self.sp.download_to_file(remote_rel_path, staged_path)
-            try:
-                with self._rpa_lock:
-                    owns_session = shared_session is None
-                    session = shared_session or ERPPortalSession(self.config, sharepoint=self.sp)
-                    try:
-                        res = session.upload_bl(
-                            pdf_path=staged_path,
-                            invoice_number=first_inv,
-                            on_existing_bl=on_existing_bl,
-                            on_step=on_rpa_step,
-                        )
-                        return str(res["reference_id"]), res.get("screenshot_path"), str(res.get("status", "uploaded"))
-                    finally:
-                        if owns_session:
-                            session.close()
-            finally:
-                staged_path.unlink(missing_ok=True)
+            with self._rpa_lock:
+                owns_session = shared_session is None
+                session = shared_session or ERPPortalSession(self.config, sharepoint=self.sp)
                 try:
-                    staged_dir.rmdir()
-                except OSError:
-                    pass
+                    res = session.upload_bl(
+                        pdf_path=staged_path,
+                        invoice_number=first_inv,
+                        on_existing_bl=on_existing_bl,
+                        on_step=on_rpa_step,
+                    )
+                    return str(res["reference_id"]), res.get("screenshot_path"), str(res.get("status", "uploaded"))
+                finally:
+                    if owns_session:
+                        session.close()
 
         if mode == "http":
             endpoint = str(self.epicoms_cfg.get("endpoint_url", "")).strip()
@@ -1180,7 +1302,7 @@ class PipelineEngine:
             api_key = os.environ.get(str(self.epicoms_cfg.get("api_key_env_var", "EPICOMS_API_KEY")))
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             timeout = float(self.epicoms_cfg.get("timeout_seconds", 30))
-            pdf_bytes = self.sp.download_bytes(remote_rel_path)
+            pdf_bytes = staged_path.read_bytes()
             resp = requests.post(
                 endpoint,
                 headers=headers,
@@ -1236,14 +1358,32 @@ class PipelineEngine:
                 },
                 metadata={"action": action_norm, "invoice_numbers": cleaned_invoices, "force_overwrite": force_overwrite, "note": note},
             )
-            if self._rename_to_success(job_id):
+            if self._prepare_renamed_pdf(job_id):
                 if proceed_to_epicoms:
                     self._inject_to_epicoms_with_retry(
                         job_id, respect_pause=False, shared_session=None, on_existing_bl=existing_policy
                     )
                 else:
-                    self.store.update_job(job_id, status="SUCCESS", epicoms_status="SKIPPED")
-                    self._sync_reports(write_failure_report=False)
+                    try:
+                        dest_name, dest_rel, archived_rel = self._finalize_to_success(
+                            job_id, staged_path=self._staged_pdf_path(job_id, self.store.get_job(job_id)["renamed_file"])  # type: ignore[index]
+                        )
+                        self._record_step(
+                            job_id,
+                            step="RENAMED",
+                            step_status="completed",
+                            message=f"Manual override finalized to Success/{dest_name} (EpicOMS skipped)"
+                            + (f" (archived original to Archive/{archived_rel.split('/')[-1]})" if archived_rel else ""),
+                            job_updates={
+                                "status": "SUCCESS",
+                                "renamed_file": dest_name,
+                                "output_path": dest_rel,
+                                "epicoms_status": "SKIPPED",
+                            },
+                        )
+                        self._sync_reports(write_failure_report=False)
+                    finally:
+                        self._cleanup_staged(job_id)
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm == "retry_ocr":
@@ -1259,8 +1399,12 @@ class PipelineEngine:
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm == "retry_epicoms":
-            if not job.get("renamed_file") or not job.get("output_path") or not self.sp.file_exists(job["output_path"]):
-                raise ValueError("Cannot retry EpicOMS: renamed PDF does not exist in SharePoint Success/ yet.")
+            if not job.get("invoice_numbers"):
+                raise ValueError("Cannot retry EpicOMS: job has no extracted invoice number yet.")
+            try:
+                self._resolve_existing_pdf(job)
+            except FileNotFoundError as exc:
+                raise ValueError(f"Cannot retry EpicOMS: {exc}") from exc
             self._record_step(
                 job_id,
                 step="MANUAL_INTERVENTION",
@@ -1269,27 +1413,31 @@ class PipelineEngine:
                 job_updates={"status": "RUNNING", "error_type": "", "error_code": "", "error_message": ""},
                 metadata={"action": action_norm, "force_overwrite": force_overwrite, "note": note},
             )
-            self._inject_to_epicoms_with_retry(
-                job_id, respect_pause=False, shared_session=None, on_existing_bl=existing_policy
-            )
+            if self._prepare_renamed_pdf(job_id):
+                self._inject_to_epicoms_with_retry(
+                    job_id, respect_pause=False, shared_session=None, on_existing_bl=existing_policy
+                )
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
 
         if action_norm in {"skip", "mark_failed"}:
             target_status = "SKIPPED" if action_norm == "skip" else "FAIL"
+            existing_rel = job.get("output_path") or job["source_path"]
+            dest_rel, write_warning = self._move_to_fail(existing_rel) if target_status == "FAIL" else (existing_rel, "")
             self._record_step(
                 job_id,
                 step="MANUAL_INTERVENTION",
                 step_status="manual",
-                message=f"Operator marked job as {target_status}. {note}".strip(),
+                message=f"Operator marked job as {target_status}. {note}{write_warning}".strip(),
                 level="WARNING",
                 job_updates={
                     "status": target_status,
+                    "output_path": dest_rel,
                     "epicoms_status": "SKIPPED",
                     "manual_override": 1,
                     "error_type": "" if target_status == "SKIPPED" else "Data",
-                    "error_message": note or f"Manually marked {target_status}",
+                    "error_message": (note or f"Manually marked {target_status}") + write_warning,
                 },
-                metadata={"action": action_norm, "note": note},
+                metadata={"action": action_norm, "note": note, "output_path": dest_rel},
             )
             self._sync_reports(write_failure_report=(target_status == "FAIL"))
             return self.store.get_job(job_id, include_steps=True)  # type: ignore[return-value]
@@ -1317,6 +1465,50 @@ class PipelineEngine:
             fallback.write_bytes(csv_bytes)
             self._logger.warning("SharePoint report upload failed for %s (%s); cached locally at %s", remote_rel_path, exc, fallback)
 
+    def _sync_sharepoint_logs(self, failed_job_ids: set[str]) -> None:
+        for handler in self._logger.handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+
+        log_file = self.local_logs_dir / "backend_pipeline.log"
+        if log_file.is_file():
+            try:
+                self.sp.upload_bytes(
+                    join_rel_path(self.logs_folder, "backend_pipeline.log"),
+                    log_file.read_bytes(),
+                    content_type="text/plain; charset=utf-8",
+                )
+            except SharePointError as exc:
+                self._logger.warning("SharePoint log upload failed for backend_pipeline.log (%s)", exc)
+
+        all_logs = list(reversed(self.store.list_logs(limit=5000)))
+        log_rows = [
+            {
+                "created_at": entry["created_at"],
+                "job_id": entry["job_id"] or "",
+                "source_file": entry["source_file"] or "",
+                "step": entry["step"],
+                "level": entry["level"],
+                "message": entry["message"],
+                "details": json.dumps(entry["details"], ensure_ascii=False) if entry["details"] else "",
+            }
+            for entry in all_logs
+        ]
+        self._upload_report_csv(join_rel_path(self.logs_folder, "pipeline_logs.csv"), LOG_CSV_FIELDS, log_rows)
+
+        failure_logs = [
+            r for r in log_rows if r["level"] in {"WARNING", "ERROR"} or (r["job_id"] and r["job_id"] in failed_job_ids)
+        ]
+        if failure_logs:
+            day_stamp = datetime.now().strftime("%Y%m%d")
+            self._upload_report_csv(
+                join_rel_path(self.logs_folder, f"failure_logs_{day_stamp}.csv"),
+                LOG_CSV_FIELDS,
+                failure_logs,
+            )
+
     def _sync_reports(self, write_failure_report: bool = False) -> None:
         jobs = self.store.list_jobs(limit=5000)
         rows = [
@@ -1342,22 +1534,26 @@ class PipelineEngine:
             }
             for j in jobs
         ]
+        failed = [r for r in rows if r["status"] == "FAIL"]
+        failed_job_ids = {r["job_id"] for r in failed}
+        day_stamp = datetime.now().strftime("%Y%m%d")
+        fail_report_remote = join_rel_path(self.reports_folder, f"failure_report_{day_stamp}.csv")
         with self._fs_lock:
             self._upload_report_csv(
                 join_rel_path(self.reports_folder, "pipeline_report.csv"),
                 PIPELINE_REPORT_FIELDS,
                 rows,
             )
-            if write_failure_report:
-                failed = [r for r in rows if r["status"] == "FAIL"]
-                if failed:
-                    day_stamp = datetime.now().strftime("%Y%m%d")
-                    self._upload_report_csv(
-                        join_rel_path(self.reports_folder, f"failure_report_{day_stamp}.csv"),
-                        PIPELINE_REPORT_FIELDS,
-                        failed,
-                    )
+            if failed:
+                self._upload_report_csv(fail_report_remote, PIPELINE_REPORT_FIELDS, failed)
+            elif write_failure_report is False:
+                # Clear today's failure report once all failed jobs have been retried and resolved
+                try:
+                    self.sp.delete_item(fail_report_remote)
+                except SharePointError:
+                    pass
             self._update_monthly_report()
+            self._sync_sharepoint_logs(failed_job_ids)
 
     def _update_monthly_report(self) -> None:
         ym = datetime.now().strftime("%Y-%m")
