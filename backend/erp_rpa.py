@@ -159,6 +159,7 @@ class ERPPortalSession:
         self.browser_channel = str(self.rpa_cfg.get("browser_channel", "")).strip() or None
         self.headless = bool(self.rpa_cfg.get("headless", True)) if headless is None else headless
         self.timeout_ms = int(self.rpa_cfg.get("timeout_ms", 20000))
+        self.ignore_https_errors = bool(self.rpa_cfg.get("ignore_https_errors", True))
         self.on_existing_bl = str(self.rpa_cfg.get("on_existing_bl", "fail")).strip().lower()
         raw_shots = str(self.rpa_cfg.get("screenshots_dir", "Logs/rpa_screenshots"))
         self.screenshots_dir = resolve_project_path(raw_shots)
@@ -319,7 +320,10 @@ class ERPPortalSession:
             if self.browser_type == "chromium" and self.browser_channel:
                 launch_kwargs["channel"] = self.browser_channel
             self._browser = browser_launcher.launch(**launch_kwargs)
-            self._context = self._browser.new_context(viewport={"width": 1366, "height": 900})
+            self._context = self._browser.new_context(
+                viewport={"width": 1366, "height": 900},
+                ignore_https_errors=self.ignore_https_errors,
+            )
             self._context.set_default_timeout(self.timeout_ms)
             self._page = self._context.new_page()
 

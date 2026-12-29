@@ -59,6 +59,7 @@
       "browser_type": "firefox",
       "browser_channel": "",
       "headless": true,
+      "ignore_https_errors": true,
       "on_existing_bl": "fail",
       "capture_save_screenshot": true,
       "timeout_ms": 20000,
