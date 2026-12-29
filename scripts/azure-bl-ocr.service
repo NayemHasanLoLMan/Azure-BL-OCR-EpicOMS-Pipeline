@@ -1,5 +1,5 @@
 [Unit]
-Description=Azure PO OCR and EpicOMS Pipeline
+Description=Azure BL OCR and EpicOMS Pipeline
 Wants=network-online.target
 After=network-online.target
 

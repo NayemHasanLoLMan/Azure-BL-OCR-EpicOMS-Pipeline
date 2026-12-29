@@ -1,7 +1,7 @@
 # Azure BL OCR & EpicOMS RPA Pipeline
 
 **Project ID:** `EPIC-RPA-BL-OCR-001`  
-Production-ready automation following the EPIC Group RPA Governance Standard: continuously watches the SharePoint `Input/` folder via **Microsoft Graph API** (no local OneDrive sync needed), extracts PO and commercial invoice numbers via Azure OpenAI, renames each PDF to `BL-<PO_number>.pdf` in SharePoint `Success/` (archiving originals in `Archive/`), then uses the separately extracted commercial invoice number to upload and save the renamed file in **EPICOMS OCSF** (`WebFrmExportInvoiceregister` → `Original BL*`). Live step tracking and manual intervention are exposed over FastAPI & SSE.
+Production-ready automation following the EPIC Group RPA Governance Standard: continuously watches the SharePoint `Input/` folder via **Microsoft Graph API** (no local OneDrive sync needed), extracts the commercial invoice number via Azure OpenAI (`gpt-6.3-astra`), renames each PDF to `BL-<invoice_number>.pdf` in SharePoint `Success/` (archiving originals in `Archive/`), uploads and saves it in **EPICOMS OCSF** (`WebFrmExportInvoiceregister` → `Original BL*`), and exposes live step tracking + manual intervention over FastAPI & SSE.
 
 ## Project Structure
 
@@ -10,7 +10,7 @@ Production-ready automation following the EPIC Group RPA Governance Standard: co
 | `Config/config.json` | Non-secret config: SharePoint base & relative folders, Azure deployment, dual-queue worker & retry settings, OCSF RPA selectors, `on_existing_bl` policy, API host/port. Never store credentials here. |
 | `backend/sharepoint.py` | Thread-safe Microsoft Graph SharePoint API client (Entra ID client credentials, token refresh, 429/5xx retries, pagination, >4 MB chunked upload sessions, atomic move/rename, health checks). |
 | `backend/app.py` | FastAPI REST + SSE backend (`/api/v1/*`, Swagger UI at `/docs`), bound to localhost by default. |
-| `backend/engine.py` | Dual-queue engine: non-blocking SharePoint folder watcher, parallel Azure extraction of PO and invoice numbers, PO based renaming, serialized EpicOMS RPA upload using the invoice number, Technical/Data retries, crash recovery, and SharePoint reports. |
+| `backend/engine.py` | Dual-queue engine: non-blocking SharePoint folder watcher, 4 parallel OCR workers, 1 dedicated RPA worker, invoice-based renaming (`BL-<invoice_number>.pdf`), full-process `Success/`/`Fail/` routing, Technical/Data retries, auth circuit breaker, crash recovery, and SharePoint reports/logs. |
 | `backend/erp_rpa.py` | Playwright Firefox RPA (`ERPPortalSession`) for live OCSF login, cookieless `(S(...))` session navigation, Edit search, row selection, invoice match guard, existing-BL guard, `Original BL*` upload, and Save. |
 | `backend/store.py` | Local SQLite persistence (`Logs/pipeline_state.db` in WAL mode) for jobs, step timelines, retries, durations, and extraction logs + thread-safe SSE `EventBus`. |
 | `scripts/` | Ubuntu systemd user service and deployment scripts, plus Windows background runner scripts. |
@@ -21,7 +21,7 @@ Production-ready automation following the EPIC Group RPA Governance Standard: co
 ## SharePoint Folder Layout (`SHAREPOINT_BASE_FOLDER` via Graph API)
 - `Input/` — Drop incoming BL PDFs here to trigger processing.
 - `Archive/` — Original incoming PDFs moved here only after the full process (OCR + rename + OCSF upload) succeeds.
-- `Success/` — Renamed `BL-<PO_number>.pdf` files that completed OCR, renaming, and OCSF ERP upload/save; the ERP lookup uses the extracted commercial invoice number.
+- `Success/` — Renamed `BL-<invoice_number>.pdf` files that completed OCR, renaming, and OCSF ERP upload/save.
 - `Fail/` — PDFs that failed at any stage (download, OCR, missing invoice, rename, or ERP upload) for manual intervention/retry.
 - `Output/` — Live `pipeline_report.csv` and daily `failure_report_YYYYMMDD.csv`.
 - `MonthlyReport/` — Auto-updated `Monthly_Performance_Report.csv`.

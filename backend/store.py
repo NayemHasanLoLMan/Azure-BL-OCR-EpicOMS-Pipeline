@@ -76,7 +76,6 @@ class PipelineStore:
                     file_fingerprint TEXT NOT NULL,
                     status TEXT NOT NULL,
                     current_step TEXT NOT NULL,
-                    po_numbers TEXT NOT NULL DEFAULT '[]',
                     invoice_numbers TEXT NOT NULL DEFAULT '[]',
                     renamed_file TEXT,
                     output_path TEXT,
@@ -126,7 +125,6 @@ class PipelineStore:
                 r["name"] for r in self._conn.execute("PRAGMA table_info(jobs)").fetchall()
             }
             for col_name, col_def in [
-                ("po_numbers", "TEXT NOT NULL DEFAULT '[]'"),
                 ("error_code", "TEXT NOT NULL DEFAULT ''"),
                 ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
                 ("ocr_duration_ms", "INTEGER"),
@@ -176,9 +174,8 @@ class PipelineStore:
         if not fields:
             return self.get_job(job_id)
         payload = dict(fields)
-        for field in ("po_numbers", "invoice_numbers"):
-            if field in payload and not isinstance(payload[field], str):
-                payload[field] = json.dumps(payload[field])
+        if "invoice_numbers" in payload and not isinstance(payload["invoice_numbers"], str):
+            payload["invoice_numbers"] = json.dumps(payload["invoice_numbers"])
         payload["updated_at"] = utc_now()
 
         cols = ", ".join(f"{k} = ?" for k in payload)
@@ -265,7 +262,6 @@ class PipelineStore:
     @staticmethod
     def _deserialize_job(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
-        data["po_numbers"] = json.loads(data.get("po_numbers") or "[]")
         data["invoice_numbers"] = json.loads(data["invoice_numbers"] or "[]")
         data["manual_override"] = bool(data["manual_override"])
         return data

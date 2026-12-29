@@ -23,12 +23,12 @@ from ocr import load_config
 PIPELINE_STAGES = [
     {"key": "FILE_DETECTED", "order": 1, "label": "File Detected", "description": "New PDF detected in SharePoint Input/ folder."},
     {"key": "OCR_STARTED", "order": 2, "label": "OCR Started", "description": "OCR job picked up by worker."},
-    {"key": "OCR_RUNNING", "order": 3, "label": "OCR Running", "description": "Azure OpenAI extracting PO and commercial invoice numbers."},
+    {"key": "OCR_RUNNING", "order": 3, "label": "OCR Running", "description": "Azure OpenAI currently extracting text and invoice number."},
     {"key": "OCR_RETRYING", "order": 3, "label": "OCR Retrying", "description": "Auto-retrying Azure OCR after a transient Technical error."},
     {"key": "EXTRACTION_LOGGED", "order": 4, "label": "Extraction Logged", "description": "OCR output and timing recorded in extraction log."},
-    {"key": "VALIDATION_SUCCESS", "order": 5, "label": "Validation Passed", "description": "At least one PO number extracted for the filename."},
-    {"key": "VALIDATION_FAILED", "order": 5, "label": "Validation Failed", "description": "OCR failed or no PO number found; routed to fail/."},
-    {"key": "RENAMING", "order": 6, "label": "Renaming File", "description": "Renaming PDF to BL-<PO_number>.pdf."},
+    {"key": "VALIDATION_SUCCESS", "order": 5, "label": "Validation Passed", "description": "Valid commercial invoice number extracted."},
+    {"key": "VALIDATION_FAILED", "order": 5, "label": "Validation Failed", "description": "OCR failed or no invoice number found; routed to fail/."},
+    {"key": "RENAMING", "order": 6, "label": "Renaming File", "description": "Renaming PDF to BL-<invoice_number>.pdf."},
     {"key": "RENAMED", "order": 7, "label": "File Renamed", "description": "Renamed BL-<invoice>.pdf staged for EpicOMS upload (moved to Success/ after full completion)."},
     {"key": "EPICOM_INJECTION_STARTED", "order": 8, "label": "EpicOMS Injecting", "description": "Uploading renamed BL PDF and invoice metadata to EpicOMS."},
     {"key": "RPA_LOGIN", "order": 8, "label": "ERP Portal Login", "description": "RPA bot signing into the ERP portal using service account credentials."},
@@ -65,8 +65,7 @@ class ProcessFileRequest(BaseModel):
 
 
 class InterveneRequest(BaseModel):
-    action: Literal["override_po", "override_invoice", "retry_ocr", "retry_epicoms", "skip", "mark_failed"]
-    po_numbers: list[str] | None = Field(default=None, description="Required when action='override_po'.")
+    action: Literal["override_invoice", "retry_ocr", "retry_epicoms", "skip", "mark_failed"]
     invoice_numbers: list[str] | None = Field(
         default=None,
         description="Required when action='override_invoice', e.g. ['E10210US26-4094'].",
@@ -103,7 +102,7 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
         version="1.0.0",
         description=(
             "Backend API for real-time visualization and control of the BL PDF OCR, "
-            "PO and invoice extraction, PO based renaming, EpicOMS injection, "
+            "invoice extraction, renaming (BL-<invoice>.pdf), EpicOMS injection, "
             "and human-in-the-loop manual intervention pipeline."
         ),
         lifespan=lifespan,
@@ -285,7 +284,6 @@ def create_app(engine: PipelineEngine | None = None) -> FastAPI:
                 job_id=job_id,
                 action=body.action,
                 invoice_numbers=body.invoice_numbers,
-                po_numbers=body.po_numbers,
                 note=body.note,
                 proceed_to_epicoms=body.proceed_to_epicoms,
                 force_overwrite=body.force_overwrite,
