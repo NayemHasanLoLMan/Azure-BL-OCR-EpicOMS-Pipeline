@@ -116,7 +116,7 @@ def _safe_screenshot(
     prefix: str,
     label: str,
     sharepoint: SharePointClient | None = None,
-    remote_dir: str = "Logs/rpa_screenshots",
+    remote_dir: str = "Project Configuration/Logs/rpa_screenshots",
 ) -> str | None:
     try:
         safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", label).strip("_") or "unknown"
@@ -161,8 +161,8 @@ class ERPPortalSession:
         self.timeout_ms = int(self.rpa_cfg.get("timeout_ms", 20000))
         self.ignore_https_errors = bool(self.rpa_cfg.get("ignore_https_errors", True))
         self.on_existing_bl = str(self.rpa_cfg.get("on_existing_bl", "fail")).strip().lower()
-        raw_shots = str(self.rpa_cfg.get("screenshots_dir", "Logs/rpa_screenshots"))
-        self.screenshots_dir = resolve_project_path(raw_shots)
+        raw_shots = str(self.rpa_cfg.get("screenshots_dir", "Project Configuration/Logs/rpa_screenshots"))
+        self.screenshots_dir = resolve_project_path("Logs/rpa_screenshots")
         self.screenshots_remote_dir = normalize_rel_path(raw_shots)
         self.sharepoint = sharepoint
 

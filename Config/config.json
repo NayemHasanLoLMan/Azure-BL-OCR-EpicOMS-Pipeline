@@ -16,12 +16,12 @@
   },
   "paths": {
     "input_dir": "Input",
-    "archive_dir": "Archive",
     "success_dir": "Success",
     "fail_dir": "Fail",
-    "logs_dir": "Logs",
-    "reports_dir": "Output",
-    "monthly_report_dir": "MonthlyReport"
+    "archive_dir": "Project Configuration/Archive",
+    "logs_dir": "Project Configuration/Logs",
+    "reports_dir": "Project Configuration/Output",
+    "monthly_report_dir": "Project Configuration/MonthlyReport"
   },
   "pipeline": {
     "filename_prefix": "BL-",
@@ -64,7 +64,7 @@
       "capture_save_screenshot": true,
       "timeout_ms": 20000,
       "session_idle_close_seconds": 120,
-      "screenshots_dir": "Logs/rpa_screenshots",
+      "screenshots_dir": "Project Configuration/Logs/rpa_screenshots",
       "selectors": {
         "username_input": "#MainContent_TextUserID",
         "password_input": "#MainContent_TextPWD",

@@ -345,8 +345,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     paths_cfg = cfg.get("paths", {})
     default_input = str(paths_cfg.get("input_dir", "Input"))
-    default_reports = str(paths_cfg.get("reports_dir", "Output"))
-    default_logs = resolve_project_path(paths_cfg.get("logs_dir", "Logs"))
+    default_reports = str(paths_cfg.get("reports_dir", "Project Configuration/Output"))
+    default_logs = resolve_project_path(paths_cfg.get("local_logs_dir", "Logs"))
     default_workers = int(cfg.get("pipeline", {}).get("workers", 4))
 
     parser = argparse.ArgumentParser(description="Extract structured shipping fields from BL/AWB PDFs via Azure OpenAI.")

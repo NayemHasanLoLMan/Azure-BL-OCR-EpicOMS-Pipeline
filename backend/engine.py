@@ -80,15 +80,17 @@ class PipelineEngine:
 
         # SharePoint document library folders (relative to SHAREPOINT_BASE_FOLDER)
         self.watch_folder = normalize_rel_path(paths.get("input_dir", "Input"))
-        self.archive_folder = normalize_rel_path(paths.get("archive_dir", "Archive"))
+        self.archive_folder = normalize_rel_path(paths.get("archive_dir", "Project Configuration/Archive"))
         self.success_folder = normalize_rel_path(paths.get("success_dir", "Success"))
         self.fail_folder = normalize_rel_path(paths.get("fail_dir", "Fail"))
-        self.logs_folder = normalize_rel_path(paths.get("logs_dir", "Logs"))
-        self.reports_folder = normalize_rel_path(paths.get("reports_dir", "Output"))
-        self.monthly_report_folder = normalize_rel_path(paths.get("monthly_report_dir", "MonthlyReport"))
+        self.logs_folder = normalize_rel_path(paths.get("logs_dir", "Project Configuration/Logs"))
+        self.reports_folder = normalize_rel_path(paths.get("reports_dir", "Project Configuration/Output"))
+        self.monthly_report_folder = normalize_rel_path(
+            paths.get("monthly_report_dir", "Project Configuration/MonthlyReport")
+        )
 
         # Local-only operational dirs: SQLite WAL DB, rotating service log, and ephemeral Playwright upload staging
-        self.local_logs_dir = resolve_project_path(paths.get("logs_dir", "Logs"))
+        self.local_logs_dir = resolve_project_path(paths.get("local_logs_dir", "Logs"))
         self.db_path = resolve_project_path(api_cfg.get("db_path", "Logs/pipeline_state.db"))
         self.work_dir = self.local_logs_dir / ".sp_work"
         self.reports_fallback_dir = self.local_logs_dir / "reports_fallback"
@@ -1208,7 +1210,7 @@ class PipelineEngine:
                     message=(
                         f"Full process succeeded: injected '{dest_name}' into EpicOMS (ref={ref}, mode={mode}) "
                         f"and saved to Success/{dest_name}"
-                        + (f" (archived original to Archive/{archived_rel.split('/')[-1]})" if archived_rel else "")
+                        + (f" (archived original to {archived_rel})" if archived_rel else "")
                     ),
                     job_updates={
                         "status": "SUCCESS",
@@ -1373,7 +1375,7 @@ class PipelineEngine:
                             step="RENAMED",
                             step_status="completed",
                             message=f"Manual override finalized to Success/{dest_name} (EpicOMS skipped)"
-                            + (f" (archived original to Archive/{archived_rel.split('/')[-1]})" if archived_rel else ""),
+                            + (f" (archived original to {archived_rel})" if archived_rel else ""),
                             job_updates={
                                 "status": "SUCCESS",
                                 "renamed_file": dest_name,
