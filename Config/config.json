@@ -45,6 +45,16 @@
     "max_bytes": 5242880,
     "backup_count": 10
   },
+  "notifications": {
+    "enabled": true,
+    "smtp_host": "smtp.office365.com",
+    "smtp_port": 587,
+    "from_name": "EPIC BOT",
+    "to": "AlMasum@epicbd.com",
+    "cc": "Hasan.Mahmood@Epicbd.com",
+    "timeout_seconds": 15,
+    "process_title": "Original BL Upload RPA Process"
+  },
   "epicoms": {
     "mode": "rpa",
     "endpoint_url": "",

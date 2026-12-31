@@ -12,6 +12,7 @@ Production-ready automation following the EPIC Group RPA Governance Standard: co
 | `backend/app.py` | FastAPI REST + SSE backend (`/api/v1/*`, Swagger UI at `/docs`), bound to localhost by default. |
 | `backend/engine.py` | Dual-queue engine: non-blocking SharePoint folder watcher, 4 parallel OCR workers, 1 dedicated RPA worker, invoice-based renaming (`BL-<invoice_number>.pdf`), full-process `Success/`/`Fail/` routing, Technical/Data retries, auth circuit breaker, crash recovery, and SharePoint reports/logs. |
 | `backend/erp_rpa.py` | Playwright Firefox RPA (`ERPPortalSession`) for live OCSF login, cookieless `(S(...))` session navigation, Edit search, row selection, invoice match guard, existing-BL guard, `Original BL*` upload, and Save. |
+| `backend/notifier.py` | SMTP HTML completion alert notifier (sends per-file `SUCCESS`/`FAIL`/`SKIPPED` updates upon job completion). |
 | `backend/store.py` | Local SQLite persistence (`Logs/pipeline_state.db` in WAL mode) for jobs, step timelines, retries, durations, and extraction logs + thread-safe SSE `EventBus`. |
 | `scripts/` | Ubuntu systemd user service and deployment scripts, plus Windows background runner scripts. |
 | `ocr.py` & `pipeline.py` | Shared Azure OpenAI parser, PDF validation, filename sanitization, and standalone batch CLIs. |
@@ -32,7 +33,7 @@ Production-ready automation following the EPIC Group RPA Governance Standard: co
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
 Copy-Item .env.example .env
-# Fill in AZURE_OPENAI_*, ERP_*, and SHAREPOINT_TENANT_ID / CLIENT_ID / CLIENT_SECRET / SITE_URL / BASE_FOLDER
+# Fill in AZURE_OPENAI_*, ERP_*, SHAREPOINT_*, and SMTP_* credentials
 ```
 *(Ensure the Entra App Registration has **`Sites.Selected`** with **`write`** permission granted on the target SharePoint site.)*
 

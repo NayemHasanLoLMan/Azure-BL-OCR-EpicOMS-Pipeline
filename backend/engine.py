@@ -15,6 +15,7 @@ from openai import AuthenticationError, NotFoundError, PermissionDeniedError
 import requests
 
 from backend.erp_rpa import ERPPortalSession, LoginRejectedError
+from backend.notifier import EmailNotifier
 from backend.sharepoint import (
     SharePointAuthError,
     SharePointClient,
@@ -69,6 +70,7 @@ class PipelineEngine:
         self,
         config: dict[str, Any] | None = None,
         sharepoint: SharePointClient | None = None,
+        notifier: EmailNotifier | None = None,
     ) -> None:
         self.config = config or load_config()
         paths = self.config.get("paths", {})
@@ -96,6 +98,7 @@ class PipelineEngine:
         self.reports_fallback_dir = self.local_logs_dir / "reports_fallback"
 
         self.sp = sharepoint or create_sharepoint_client(self.config)
+        self.notifier = notifier or EmailNotifier(self.config)
 
         self.filename_prefix = str(pipe.get("filename_prefix", "BL-"))
         self.move_files = bool(pipe.get("move_files", False))
@@ -916,6 +919,7 @@ class PipelineEngine:
             duration_ms=duration_ms,
         )
         self._sync_reports(write_failure_report=True)
+        self._send_completion_email(job_id)
 
     def _prepare_renamed_pdf(self, job_id: str, pdf_bytes: bytes | None = None) -> bool:
         """Stage BL-<invoice>.pdf locally for ERP upload; SharePoint Success/ is written only after full process success."""
@@ -1174,6 +1178,7 @@ class PipelineEngine:
                         duration_ms=rpa_ms,
                     )
                     self._sync_reports(write_failure_report=False)
+                    self._send_completion_email(job_id)
                     return
 
                 # Full process succeeded (OCR + rename + ERP upload & save) -> finalize in SharePoint Success/ & Archive/
@@ -1201,6 +1206,7 @@ class PipelineEngine:
                         duration_ms=rpa_ms,
                     )
                     self._sync_reports(write_failure_report=True)
+                    self._send_completion_email(job_id)
                     return
 
                 self._record_step(
@@ -1235,6 +1241,7 @@ class PipelineEngine:
                     duration_ms=rpa_ms,
                 )
                 self._sync_reports(write_failure_report=False)
+                self._send_completion_email(job_id)
                 return
 
             err_type = getattr(last_exc, "error_type", "Technical")
@@ -1446,7 +1453,32 @@ class PipelineEngine:
 
         raise ValueError(f"Unsupported action '{action}'. Use override_invoice, retry_ocr, retry_epicoms, skip, or mark_failed.")
 
-    # ---------- Governance Reporting & Live Status ----------
+    # ---------- Governance Reporting, Email Notifications & Live Status ----------
+
+    def _send_completion_email(self, job_id: str) -> None:
+        if not self.notifier.is_configured:
+            return
+        job = self.store.get_job(job_id)
+        if not job:
+            return
+        try:
+            sent_to = self.notifier.notify_job(job)
+            self._emit(
+                "notification",
+                "EMAIL_SENT",
+                f"Sent {job['status']} completion email for '{job['source_file']}' to {', '.join(sent_to)}",
+                job=job,
+                details={"recipients": sent_to, "status": job["status"]},
+            )
+        except Exception as exc:
+            self._emit(
+                "notification",
+                "EMAIL_FAILED",
+                f"Failed to send completion email for '{job['source_file']}': {exc}",
+                level="WARNING",
+                job=job,
+                details={"error": str(exc)},
+            )
 
     @staticmethod
     def _format_csv_bytes(fieldnames: list[str], rows: list[dict[str, Any]]) -> bytes:
